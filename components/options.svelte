@@ -14,7 +14,7 @@
   import { REPOSITORY_URL } from '~/lib/links'
   import { ShotActions } from '~/lib/shot-actions'
   import { ShotLibrary } from '~/lib/shot-library'
-  import type { Shot } from '~/lib/shot'
+  import type { Opening } from '~/lib/shot-viewer'
   import type { SymbolName } from '~/lib/symbols'
   import { themeController } from '~/lib/theme-controller'
   import type { OptionsView } from '~/messages'
@@ -32,11 +32,11 @@
     toolbar?: Snippet
     notice?: Snippet
     onchangeshortcuts?: () => Promise<unknown>
-    editing?: Shot | null
-    oneditopened?: () => void
+    opening?: Opening | null
+    onopened?: () => void
   }
 
-  const { toolbar, notice, onchangeshortcuts, editing, oneditopened }: Props =
+  const { toolbar, notice, onchangeshortcuts, opening, onopened }: Props =
     $props()
 
   let settings = $state<Settings>(DEFAULT_SETTINGS)
@@ -146,8 +146,8 @@
           {actions}
           {settings}
           shortcut={pickShortcut}
-          {editing}
-          {oneditopened} />
+          {opening}
+          {onopened} />
       {:else}
         <SettingsView
           {settings}

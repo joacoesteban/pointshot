@@ -13,6 +13,10 @@ import type { ShotLibrary } from './shot-library'
 export type Size = { readonly width: number; readonly height: number }
 export type Previewing = { readonly shot: Shot; readonly image: string | null }
 export type Editing = { readonly shot: Shot; readonly image: string }
+export type Opening = {
+  readonly shot: Shot
+  readonly view: 'preview' | 'editor'
+}
 
 // The preview and editor state behind a shot grid, shared by the popup and the options library.
 export class ShotViewer {

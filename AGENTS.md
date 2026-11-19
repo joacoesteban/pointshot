@@ -122,7 +122,10 @@ cannot decrypt the profile; never run these tasks unless asked.
   reaches the library as a `captured` event, filed under `app:<name>`, which
   `siteOf` reads as the app's name, and titled by its window. The extension's
   commands work from anywhere: its four captures open the overlay pinned to
-  their mode, and its popup toggle shows or hides the library. Picking has
+  their mode, and its popup toggle shows or hides the extension's popup in a
+  window of its own (`ui/popup.svelte`, `src/popup.rs`), which fits its height
+  to the popup, moves when dragged, hides during a capture, and sends its
+  previews and settings to the main window. Picking has
   Alt+Shift+S, the extension's shortcut, and the settings' Change shortcuts
   records the others (`ui/shortcut.ts`, `src/shortcut.rs`, keyed by action),
   which the window keeps in localStorage and registers again at launch. The
@@ -132,7 +135,7 @@ cannot decrypt the profile; never run these tasks unless asked.
   where it quits. A capture made with it hidden shows the
   extension's toast in a small window of its own (`ui/toast.svelte`), and a
   click on it opens the capture in the extension's editor through the options
-  page's `editing` prop. On macOS a capture first checks the Accessibility and
+  page's `opening` prop, which the popup's previews go through too. On macOS a capture first checks the Accessibility and
   Screen Recording permissions (`src/permissions.rs`); with either missing it
   opens the library, whose `ui/permissions.svelte` asks for them. CI does not
   check the Rust: `mise run desktop:check` runs rustfmt, clippy and its tests,

@@ -22,7 +22,7 @@ export type Placement = {
 
 const FRICTION = 0.85
 const MARGIN = 24
-const INTERACTIVE = 'button, a, input, select, textarea, [role="button"]'
+export const INTERACTIVE = 'button, a, input, select, textarea, [role="button"]'
 
 const pointOf = ({ clientX: x, clientY: y }: PointerEvent): Vec => ({ x, y })
 

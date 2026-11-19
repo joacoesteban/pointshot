@@ -1,5 +1,6 @@
 use crate::picker::{Aimed, Picker, Source, Target};
 use crate::platform;
+use crate::popup::POPUP;
 use crate::tree::{Frame, Point, Step};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -347,7 +348,16 @@ pub async fn start(app: AppHandle, mode: String) {
     main.iter().for_each(|main| {
         main.hide().ok();
     });
+    let popup = app
+        .get_webview_window(POPUP)
+        .filter(|popup| popup.is_visible().unwrap_or(false));
+    popup.iter().for_each(|popup| {
+        popup.hide().ok();
+    });
     let captured = stage.session(&app, &picker, &mode).await;
+    popup.iter().for_each(|popup| {
+        popup.show().ok();
+    });
     if captured.is_err() {
         stage.close(&app);
         picker.finish(None).await;

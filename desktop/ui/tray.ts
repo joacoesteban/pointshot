@@ -7,17 +7,24 @@ import { ResultAsync, okAsync } from 'neverthrow'
 import { match, P } from 'ts-pattern'
 import { t } from '~/lib/i18n'
 import { say } from './browser'
-import { COMMANDS, Shortcut } from './shortcut'
+import type { OptionsView } from '~/messages'
+import { COMMANDS, Shortcut, type Action } from './shortcut'
 
 const ID = 'pointshot'
 
-export const showLibrary = () => {
-  location.hash = 'library'
+export const show = (view: OptionsView) => {
+  location.hash = view
   const window = getCurrentWindow()
   void Promise.all([window.unminimize(), window.show(), window.setFocus()])
 }
 
-// Each of the extension's commands, with its shortcut where one is set; showing the library comes after the captures.
+const run = (action: Action) => {
+  void match(action)
+    .with('popup', () => invoke('toggle_popup'))
+    .otherwise((mode) => invoke('capture', { mode }))
+}
+
+// Each of the extension's commands, with its shortcut where one is set; the popup and the library come after the captures.
 const menu = () => {
   const shortcuts = Shortcut.all()
   return Menu.new({
@@ -25,24 +32,25 @@ const menu = () => {
       ...COMMANDS.flatMap(({ action, description }) => {
         const item = {
           id: action,
-          text: match(action)
-            .with('library', () => t('libraryTitle'))
-            .otherwise(() => t(description)),
+          text: t(description),
           ...match(shortcuts[action])
             .with('', () => ({}))
             .otherwise((accelerator) => ({ accelerator })),
           action: () => {
-            match(action)
-              .with('library', showLibrary)
-              .otherwise((mode) => {
-                void invoke('capture', { mode })
-              })
+            run(action)
           },
         }
         return match(action)
-          .with('library', () => [{ item: 'Separator' as const }, item])
+          .with('popup', () => [{ item: 'Separator' as const }, item])
           .otherwise(() => [item])
       }),
+      {
+        id: 'library',
+        text: t('libraryTitle'),
+        action: () => {
+          show('library')
+        },
+      },
       { item: 'Separator' as const },
       {
         id: 'quit',
@@ -78,7 +86,7 @@ const make = () =>
     String,
   )
 
-// The tray, the menu bar on macOS, starts a capture or brings back the library, which closing only hides.
+// The tray, the menu bar on macOS, starts a capture, toggles the popup or brings back the library, which closing only hides.
 // A reload of the window, or a new shortcut, finds the tray made before, so it only takes the new menu.
 // Linux has one only with an appindicator library installed.
 export const tray = () =>

@@ -5,6 +5,7 @@ mod download;
 mod permissions;
 mod picker;
 mod platform;
+mod popup;
 mod shortcut;
 mod stage;
 mod tree;
@@ -12,7 +13,7 @@ mod tree;
 use picker::Picker;
 use stage::{MAIN, Stage};
 use tauri::webview::{DownloadEvent, NewWindowResponse};
-use tauri::{AppHandle, Emitter, Manager, RunEvent, WebviewWindowBuilder, WindowEvent};
+use tauri::{AppHandle, Manager, RunEvent, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_global_shortcut::ShortcutState;
 use tauri_plugin_opener::OpenerExt;
 
@@ -38,9 +39,11 @@ fn main() {
                         && let Some(action) = app.state::<shortcut::Hotkey>().action(shortcut)
                     {
                         match action.as_str() {
-                            // The extension's toggle-popup: the window shows or hides the library.
-                            "library" => {
-                                app.emit_to(MAIN, "library", ()).ok();
+                            "popup" => {
+                                let app = app.clone();
+                                tauri::async_runtime::spawn(
+                                    async move { popup::toggle(&app).ok() },
+                                );
                             }
                             _ => {
                                 tauri::async_runtime::spawn(stage::start(app.clone(), action));
@@ -97,6 +100,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             stage::capture,
+            popup::toggle_popup,
             stage::aim,
             stage::walk,
             stage::pick,

@@ -20,7 +20,7 @@ impl Hotkey {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    // An overlay mode to start the capture in, or "library".
+    // An overlay mode to start the capture in, or "popup".
     pub fn action(&self, fired: &Shortcut) -> Option<String> {
         self.shortcuts()
             .iter()

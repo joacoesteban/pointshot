@@ -1,8 +1,7 @@
 <script lang="ts">
   import { invoke } from '@tauri-apps/api/core'
   import { listen } from '@tauri-apps/api/event'
-  import { getCurrentWindow } from '@tauri-apps/api/window'
-  import { ResultAsync, okAsync } from 'neverthrow'
+  import { okAsync } from 'neverthrow'
   import toast from 'svelte-french-toast'
   import { match } from 'ts-pattern'
   import Button from '~/components/button.svelte'
@@ -12,11 +11,13 @@
   import { Img } from '~/lib/image'
   import type { Shot } from '~/lib/shot'
   import { ShotLibrary } from '~/lib/shot-library'
+  import type { Opening } from '~/lib/shot-viewer'
+  import type { OptionsView } from '~/messages'
   import { say } from './browser'
   import Permissions from './permissions.svelte'
   import { Shortcut } from './shortcut'
   import ShortcutDialog from './shortcut-dialog.svelte'
-  import { showLibrary, tray } from './tray'
+  import { show, tray } from './tray'
 
   type Captured = {
     readonly image: string
@@ -31,7 +32,7 @@
 
   // The latest capture's save, which a click on the toast may outrun.
   let latest = okAsync<Shot | null, Error>(null)
-  let editing = $state.raw<Shot | null>(null)
+  let opening = $state.raw<Opening | null>(null)
 
   // The app already put the image on the clipboard, so the window only files it.
   void listen<Captured>(
@@ -60,23 +61,22 @@
 
   // The toast after a capture made with the library hidden opens that capture in the editor.
   void listen('edit', () => {
-    showLibrary()
+    show('library')
     void latest.map((shot) => {
-      editing = shot
+      opening = match(shot)
+        .with(null, () => null)
+        .otherwise((shot) => ({ shot, view: 'editor' }) as const)
     })
   })
 
-  // The extension's toggle-popup: the shortcut hides the window when it is in front, and shows the library otherwise.
-  void listen('library', () => {
-    const window = getCurrentWindow()
-    void ResultAsync.fromPromise(
-      Promise.all([window.isVisible(), window.isFocused()]),
-      String,
-    ).map(([visible, focused]) =>
-      match({ visible, focused })
-        .with({ visible: true, focused: true }, () => window.hide())
-        .otherwise(showLibrary),
-    )
+  // The popup previews its shots and opens its settings here, as the extension's opens the options page.
+  void listen<Shot>('open', ({ payload: shot }) => {
+    show('library')
+    opening = { shot, view: 'preview' }
+  })
+
+  void listen<OptionsView>('options', ({ payload }) => {
+    show(payload)
   })
 
   void listen<string>('failed', ({ payload }) => {
@@ -97,9 +97,9 @@
 
 <Options
   onchangeshortcuts={changeShortcut}
-  {editing}
-  oneditopened={() => {
-    editing = null
+  {opening}
+  onopened={() => {
+    opening = null
   }}>
   {#snippet toolbar()}
     <Button

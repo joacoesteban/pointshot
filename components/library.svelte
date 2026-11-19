@@ -17,7 +17,7 @@
   import Button from './button.svelte'
   import Confirm from './confirm.svelte'
   import ShotCard from './shot-card.svelte'
-  import { ShotViewer } from '~/lib/shot-viewer'
+  import { ShotViewer, type Opening } from '~/lib/shot-viewer'
   import ShotDialogs from './shot-dialogs.svelte'
   import SymbolButton from './symbol-button.svelte'
 
@@ -27,9 +27,9 @@
     settings: Settings
     // The shortcut that picks an element, shown in the empty state when set.
     shortcut: string
-    // A shot the desktop app asks to open in the editor, cleared through oneditopened once it is.
-    editing?: Shot | null | undefined
-    oneditopened?: (() => void) | undefined
+    // A shot the desktop app asks to open, cleared through onopened once it is.
+    opening?: Opening | null | undefined
+    onopened?: (() => void) | undefined
   }
 
   const {
@@ -37,8 +37,8 @@
     actions,
     settings,
     shortcut,
-    editing = null,
-    oneditopened,
+    opening = null,
+    onopened,
   }: Props = $props()
 
   // Sites beyond this many chips move into a select, so a long tail of domains does not wrap into rows of pills.
@@ -115,12 +115,17 @@
   )
 
   $effect(() => {
-    match(editing)
-      .with(P.nonNullable, (shot) => {
-        viewer.openEditor(shot)
-        oneditopened?.()
+    match(opening)
+      .with({ view: 'preview' }, ({ shot }) => {
+        viewer.open(shot)
+        onopened?.()
       })
-      .otherwise(() => undefined)
+      .with({ view: 'editor' }, ({ shot }) => {
+        viewer.openEditor(shot)
+        onopened?.()
+      })
+      .with(null, () => undefined)
+      .exhaustive()
   })
 
   // svelte-ignore state_referenced_locally

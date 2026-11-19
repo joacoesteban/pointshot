@@ -4,8 +4,8 @@ import { match, P } from 'ts-pattern'
 import { z } from 'zod'
 import type { MessageKey } from '~/lib/i18n'
 
-// What each shortcut does: start the overlay in one of its modes, or show or hide the library.
-export type Action = 'element' | 'area' | 'visible' | 'page' | 'library'
+// What each shortcut does: start the overlay in one of its modes, or show or hide the popup.
+export type Action = 'element' | 'area' | 'visible' | 'page' | 'popup'
 
 // The extension's commands, which name the shortcuts in the settings and the tray.
 export const COMMANDS: readonly {
@@ -21,7 +21,7 @@ export const COMMANDS: readonly {
   },
   { command: 'snag-visible', action: 'visible', description: 'commandVisible' },
   { command: 'snag-page', action: 'page', description: 'commandPage' },
-  { command: 'toggle-popup', action: 'library', description: 'commandToggle' },
+  { command: 'toggle-popup', action: 'popup', description: 'commandToggle' },
 ]
 
 const KEY = 'shortcuts'
@@ -32,7 +32,7 @@ const Shortcuts = z.object({
   area: z.string().catch(''),
   visible: z.string().catch(''),
   page: z.string().catch(''),
-  library: z.string().catch(''),
+  popup: z.string().catch(''),
 })
 
 type Shortcuts = z.infer<typeof Shortcuts>
