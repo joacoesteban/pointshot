@@ -104,6 +104,7 @@ fn main() {
             stage::aim,
             stage::walk,
             stage::pick,
+            stage::focus,
             stage::cancel,
             clipboard::copy,
             clipboard::copy_text,

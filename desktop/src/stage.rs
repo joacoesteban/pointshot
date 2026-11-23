@@ -18,7 +18,7 @@ use tauri::{
 use tauri_plugin_clipboard_manager::ClipboardExt;
 use tokio::sync::oneshot;
 
-// Long enough for the window server to take the overlays off screen, and the picked app to come back to the front, before the capture.
+// Long enough for the window server to take the overlays off screen before the capture.
 const OFFSTAGE: Duration = Duration::from_millis(200);
 pub const MAIN: &str = "main";
 const TOAST: &str = "toast";
@@ -118,6 +118,7 @@ pub enum Walk {
 #[derive(Default)]
 pub struct Stage {
     screens: Mutex<HashMap<String, Screen>>,
+    aimed: Mutex<Option<Option<Aimed>>>,
     ending: Mutex<Option<oneshot::Sender<Option<Picked>>>>,
     running: tokio::sync::Mutex<()>,
 }
@@ -144,33 +145,60 @@ impl Stage {
             .map(|(index, monitor)| (format!("overlay-{index}"), Screen::of(monitor)))
             .collect();
         *locked(&self.screens) = screens.clone();
-        screens.iter().try_for_each(|(label, screen)| {
-            let window = WebviewWindowBuilder::new(
-                app,
-                label,
-                WebviewUrl::App(format!("overlay.html?mode={mode}").into()),
-            )
-            .title("Pointshot")
-            .transparent(true)
-            .decorations(false)
-            .shadow(false)
-            .always_on_top(true)
-            .visible_on_all_workspaces(true)
-            .skip_taskbar(true)
-            .resizable(false)
-            .focused(false)
-            .visible(false)
-            .build()?;
-            platform::place(&window, screen)?;
-            window.show()?;
-            match home {
-                Some(home) if home == *screen => window.set_focus(),
-                _ => Ok(()),
+        *locked(&self.aimed) = None;
+        platform::grab(app)?;
+        let overlays = screens
+            .iter()
+            .map(|(label, screen)| {
+                let window = WebviewWindowBuilder::new(
+                    app,
+                    label,
+                    WebviewUrl::App(format!("overlay.html?mode={mode}").into()),
+                )
+                .title("Pointshot")
+                .transparent(true)
+                .decorations(false)
+                .shadow(false)
+                .always_on_top(true)
+                .visible_on_all_workspaces(true)
+                .skip_taskbar(true)
+                .resizable(false)
+                .focused(false)
+                .visible(false)
+                .build()?;
+                platform::overlay(&window)?;
+                platform::place(&window, screen)?;
+                window.show()?;
+                Ok((*screen, window))
+            })
+            .collect::<tauri::Result<Vec<_>>>()?;
+        *locked(&self.aimed) = None;
+        overlays
+            .iter()
+            .find(|(screen, _)| Some(*screen) == home)
+            .map_or(Ok(()), |(_, window)| platform::focus(window))
+    }
+
+    // The overlay on the display at a point in native units, and the point in its CSS pixels.
+    #[cfg(target_os = "macos")]
+    pub fn under(&self, point: Point) -> Option<(String, Point)> {
+        locked(&self.screens).iter().find_map(|(label, screen)| {
+            let client = screen.client(point);
+            let tauri::LogicalSize { width, height } = screen.size.to_logical::<f64>(screen.scale);
+            Frame {
+                x: 0.,
+                y: 0.,
+                width,
+                height,
             }
+            .contains(client)
+            .then(|| (label.clone(), client))
         })
     }
 
     fn close(&self, app: &AppHandle) {
+        platform::ungrab(app).ok();
+        *locked(&self.aimed) = None;
         locked(&self.screens).drain().for_each(|(label, _)| {
             app.get_webview_window(&label)
                 .map(|window| window.destroy());
@@ -190,7 +218,14 @@ impl Stage {
         }
     }
 
-    fn show(&self, app: &AppHandle, aimed: Option<Aimed>) -> tauri::Result<()> {
+    pub fn show(&self, app: &AppHandle, aimed: Option<Aimed>) -> tauri::Result<()> {
+        {
+            let mut shown = locked(&self.aimed);
+            if shown.as_ref() == Some(&aimed) {
+                return Ok(());
+            }
+            *shown = Some(aimed.clone());
+        }
         locked(&self.screens)
             .iter()
             .try_for_each(|(label, screen)| {
@@ -432,6 +467,12 @@ pub fn pick(
         density,
     }));
     Ok(())
+}
+
+#[tauri::command]
+pub fn focus(window: WebviewWindow, stage: State<'_, Stage>) -> Result<(), String> {
+    stage.screen(window.label())?;
+    platform::focus(&window).map_err(|error| error.to_string())
 }
 
 #[tauri::command]

@@ -9,14 +9,14 @@ type Node = <Accessibility as Tree>::Node;
 
 type Job = Box<dyn FnOnce(&mut Session) + Send>;
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Target {
     pub frame: Frame,
     pub label: String,
 }
 
 // The aimed node, and the window it sits in for the overlay's Window mode.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Aimed {
     #[serde(flatten)]
     pub node: Target,
@@ -41,7 +41,6 @@ impl Session {
         if self.tree.is_none() {
             self.tree = Some(Accessibility::connect()?);
         }
-        self.tree.iter().for_each(Accessibility::hold);
         self.aim = Aim::default();
         Ok(())
     }
@@ -64,17 +63,11 @@ impl Session {
 
     // An area or a display has no picked node, so the source is whatever shows at the frame's center.
     fn finish(&mut self, frame: Option<Frame>) -> Source {
-        let node = self
-            .tree
-            .as_ref()
-            .zip(frame)
-            .and_then(|(tree, frame)| tree.at(frame.center()));
-        self.tree.iter().for_each(|tree| tree.raise(node.as_ref()));
         let source = self
             .tree
             .as_ref()
-            .zip(node.as_ref())
-            .map(|(tree, node)| tree.source(node));
+            .zip(frame)
+            .and_then(|(tree, frame)| tree.at(frame.center()).map(|node| tree.source(&node)));
         self.tree.iter().for_each(Accessibility::release);
         self.aim = Aim::default();
         source.unwrap_or_default()

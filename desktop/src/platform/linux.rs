@@ -1,8 +1,12 @@
 use crate::picker::Source;
 use crate::tree::{Frame, Point, Tree};
 use anyhow::Context as _;
+use gtk::gdk::prelude::SeatExt;
+use gtk::gdk::{Display, Seat, SeatCapabilities};
+use gtk::prelude::WidgetExt;
 use image::RgbaImage;
 use serde::de::DeserializeOwned;
+use tauri::{AppHandle, Webview, WebviewWindow};
 use x11rb::connection::Connection as _;
 use x11rb::protocol::xproto::{Atom, AtomEnum, ConnectionExt as _, ImageFormat, MapState, Window};
 use x11rb::rust_connection::RustConnection;
@@ -194,10 +198,6 @@ impl Accessibility {
         }
     }
 
-    pub fn hold(&self) {}
-
-    pub fn raise(&self, _: Option<&Node>) {}
-
     pub fn source(&self, node: &Node) -> Source {
         let name = |node: Option<&Node>| {
             node.and_then(|node| self.property::<String>(node, "Name"))
@@ -330,4 +330,29 @@ pub fn tray_supported() -> bool {
     ]
     .into_iter()
     .any(|name| unsafe { libloading::Library::new(name) }.is_ok())
+}
+
+fn seat() -> Option<Seat> {
+    Display::default()?.default_seat()
+}
+
+// The overlay never takes focus, so it grabs the keyboard instead, and GTK hands the grabbed keys to the window's focus widget, which an unfocused webview is not.
+pub fn focus(window: &WebviewWindow) -> tauri::Result<()> {
+    let target = window.clone();
+    window.run_on_main_thread(move || {
+        let webview: &Webview = target.as_ref();
+        webview.set_focus().ok();
+        if let Some((window, seat)) = target
+            .gtk_window()
+            .ok()
+            .and_then(|window| window.window())
+            .zip(seat())
+        {
+            seat.grab(&window, SeatCapabilities::KEYBOARD, false, None, None, None);
+        }
+    })
+}
+
+pub fn ungrab(app: &AppHandle) -> tauri::Result<()> {
+    app.run_on_main_thread(|| seat().iter().for_each(SeatExt::ungrab))
 }

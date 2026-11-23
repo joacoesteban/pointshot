@@ -104,8 +104,14 @@ cannot decrypt the profile; never run these tasks unless asked.
   ancestor, which the overlay's Window mode frames in the extension's page
   slot (Command+Shift). The tree lives on one thread in `src/picker.rs`;
   `src/stage.rs` opens a transparent overlay on each display and converts its
-  CSS pixels to the platform's units. The UI in `desktop/ui` is Svelte built
-  by `desktop/vite.config.ts`, which resolves `~/` to the repository and swaps
+  CSS pixels to the platform's units. The overlays take their input without
+  ever activating Pointshot, so the app the user is in, or switches to, stays
+  active: on macOS a session event tap aims straight in Rust on hover and
+  sends keys, clicks and coalesced drags to the overlay under the pointer,
+  which replays them as DOM events; on Windows a window that never activates
+  gets its keys from a low-level keyboard hook; on Linux the overlay grabs the
+  keyboard. The UI in `desktop/ui` is Svelte
+  built by `desktop/vite.config.ts`, which resolves `~/` to the repository and swaps
   `wxt/browser` for `ui/browser.ts`, so the overlay renders the extension's
   `Outline` and `SnagToast` and reads the extension's copy, with `ui/locales`
   overriding the lines that speak of pages or sites. The main window is the

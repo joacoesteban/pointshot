@@ -6,11 +6,11 @@ mod macos;
 mod windows;
 
 #[cfg(target_os = "linux")]
-pub use linux::{Accessibility, tray_supported};
+pub use linux::{Accessibility, focus, tray_supported, ungrab};
 #[cfg(target_os = "macos")]
-pub use macos::{Accessibility, grant, permissions, pixels_per_unit, place};
+pub use macos::{Accessibility, grab, grant, overlay, permissions, pixels_per_unit, place, ungrab};
 #[cfg(target_os = "windows")]
-pub use windows::Accessibility;
+pub use windows::{Accessibility, focus, grab, overlay, ungrab};
 
 // Only macOS asks for permissions to read other apps and the screen.
 #[cfg(not(target_os = "macos"))]
@@ -38,6 +38,36 @@ pub fn pixels_per_unit(_: f64) -> f64 {
 pub fn place(window: &tauri::WebviewWindow, screen: &crate::stage::Screen) -> tauri::Result<()> {
     window.set_position(screen.origin)?;
     window.set_size(screen.size)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub fn overlay(_: &tauri::WebviewWindow) -> tauri::Result<()> {
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub fn grab(_: &tauri::AppHandle) -> tauri::Result<()> {
+    Ok(())
+}
+
+// macOS routes the keys to the overlay under the pointer itself.
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+pub fn focus(_: &tauri::WebviewWindow) -> tauri::Result<()> {
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Key {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    key: &'static str,
+    code: &'static str,
+    shift_key: bool,
+    ctrl_key: bool,
+    alt_key: bool,
+    meta_key: bool,
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]

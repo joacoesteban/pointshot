@@ -1,7 +1,10 @@
 use crate::picker::Source;
+use crate::platform::Key;
 use crate::tree::{Frame, Point, Tree};
 use image::RgbaImage;
-use windows::Win32::Foundation::{CloseHandle, HWND, RECT};
+use std::cell::{Cell, RefCell};
+use tauri::{AppHandle, Emitter, WebviewWindow};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
@@ -12,9 +15,21 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTreeWalker,
 };
-use windows::Win32::UI::WindowsAndMessaging::{
-    GW_HWNDNEXT, GetTopWindow, GetWindow, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible,
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, VIRTUAL_KEY, VK_DOWN, VK_ESCAPE, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT,
+    VK_LWIN, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_UP,
 };
+use windows::Win32::UI::WindowsAndMessaging::{
+    CallNextHookEx, GW_HWNDNEXT, GetTopWindow, GetWindow, GetWindowRect, GetWindowThreadProcessId,
+    HC_ACTION, HHOOK, IsWindowVisible, KBDLLHOOKSTRUCT, SetWindowsHookExW, UnhookWindowsHookEx,
+    WH_KEYBOARD_LL, WM_KEYDOWN, WM_SYSKEYDOWN,
+};
+
+// A low-level hook runs on the thread that installed it, the main thread, and as a plain function reaches the overlay only through a static.
+thread_local! {
+    static HOOK: Cell<Option<HHOOK>> = const { Cell::new(None) };
+    static KEYS: RefCell<Option<WebviewWindow>> = const { RefCell::new(None) };
+}
 
 #[derive(Clone)]
 pub struct Node {
@@ -97,10 +112,6 @@ impl Accessibility {
         }
     }
 
-    pub fn hold(&self) {}
-
-    pub fn raise(&self, _: Option<&Node>) {}
-
     pub fn source(&self, node: &Node) -> Source {
         Source {
             app: unsafe { node.element.CurrentProcessId() }
@@ -119,6 +130,100 @@ impl Accessibility {
 
     pub fn capture(&self, frame: Frame) -> anyhow::Result<RgbaImage> {
         crate::platform::xcap_capture(frame)
+    }
+}
+
+// Clicks and hover reach a window that never activates, so the app the user is in stays active.
+pub fn overlay(window: &WebviewWindow) -> tauri::Result<()> {
+    window.set_focusable(false)
+}
+
+pub fn focus(window: &WebviewWindow) -> tauri::Result<()> {
+    let target = window.clone();
+    window.run_on_main_thread(move || KEYS.set(Some(target)))
+}
+
+// A window that never activates gets no keys, so a low-level hook hands them to the overlay.
+pub fn grab(app: &AppHandle) -> tauri::Result<()> {
+    app.run_on_main_thread(|| {
+        HOOK.set(unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook), None, 0) }.ok());
+    })
+}
+
+pub fn ungrab(app: &AppHandle) -> tauri::Result<()> {
+    app.run_on_main_thread(|| {
+        KEYS.take();
+        HOOK.take().into_iter().for_each(|hook| {
+            unsafe { UnhookWindowsHookEx(hook) }.ok();
+        });
+    })
+}
+
+// The overlay acts on the arrows, Enter and Escape, so the app underneath never sees them. Shift and Control pass through, and reach the overlay only for its mode.
+unsafe extern "system" fn hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let forwarded = match u32::try_from(code) {
+        Ok(HC_ACTION) => forward(wparam, unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) }),
+        _ => None,
+    };
+    match forwarded {
+        Some("Shift" | "Control") | None => unsafe { CallNextHookEx(None, code, wparam, lparam) },
+        Some(_) => LRESULT(1),
+    }
+}
+
+fn forward(
+    wparam: WPARAM,
+    &KBDLLHOOKSTRUCT {
+        vkCode: virtual_key,
+        ..
+    }: &KBDLLHOOKSTRUCT,
+) -> Option<&'static str> {
+    let pressed = VIRTUAL_KEY(u16::try_from(virtual_key).ok()?);
+    let (key, code) = named(pressed)?;
+    let window = KEYS.with_borrow(Option::clone)?;
+    let down = matches!(u32::try_from(wparam.0), Ok(WM_KEYDOWN | WM_SYSKEYDOWN));
+    // The hook runs before the key's own state changes, so the pressed key counts as the event says.
+    let held = |keys: [VIRTUAL_KEY; 2]| match keys.contains(&pressed) {
+        true => down,
+        false => keys
+            .iter()
+            .any(|key| unsafe { GetAsyncKeyState(key.0.into()) } < 0),
+    };
+    let kind = match down {
+        true => "keydown",
+        false => "keyup",
+    };
+    window
+        .emit_to(
+            window.label(),
+            "key",
+            Key {
+                kind,
+                key,
+                code,
+                shift_key: held([VK_LSHIFT, VK_RSHIFT]),
+                ctrl_key: held([VK_LCONTROL, VK_RCONTROL]),
+                alt_key: held([VK_LMENU, VK_RMENU]),
+                meta_key: held([VK_LWIN, VK_RWIN]),
+            },
+        )
+        .ok();
+    Some(key)
+}
+
+fn named(key: VIRTUAL_KEY) -> Option<(&'static str, &'static str)> {
+    match key {
+        VK_UP => Some(("ArrowUp", "ArrowUp")),
+        VK_DOWN => Some(("ArrowDown", "ArrowDown")),
+        VK_LEFT => Some(("ArrowLeft", "ArrowLeft")),
+        VK_RIGHT => Some(("ArrowRight", "ArrowRight")),
+        VK_RETURN => Some(("Enter", "Enter")),
+        VK_ESCAPE => Some(("Escape", "Escape")),
+        VK_LSHIFT => Some(("Shift", "ShiftLeft")),
+        VK_RSHIFT => Some(("Shift", "ShiftRight")),
+        VK_LCONTROL => Some(("Control", "ControlLeft")),
+        VK_RCONTROL => Some(("Control", "ControlRight")),
+        _ => None,
     }
 }
 

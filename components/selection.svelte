@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { Result } from 'neverthrow'
   import { fade } from 'svelte/transition'
   import { match, P } from 'ts-pattern'
   import { span, type Area, type Point } from '~/lib/region'
@@ -39,7 +40,10 @@
     const { currentTarget, pointerId } = event
     match(currentTarget)
       .with(P.instanceOf(Element), (overlay) => {
-        overlay.setPointerCapture(pointerId)
+        // The desktop app on macOS dispatches synthetic pointers, which have no capture to set.
+        Result.fromThrowable(() => {
+          overlay.setPointerCapture(pointerId)
+        })()
       })
       .otherwise(() => undefined)
     start = pointOf(event)

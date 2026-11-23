@@ -1,10 +1,8 @@
 <script lang="ts">
   import { invoke } from '@tauri-apps/api/core'
   import { listen } from '@tauri-apps/api/event'
-  import { getCurrentWindow } from '@tauri-apps/api/window'
   import { from, fromEvent, throttle } from 'rxjs'
   import { match, P } from 'ts-pattern'
-  import Filters from '~/components/filters.svelte'
   import Outline from '~/components/outline.svelte'
   import Selection from '~/components/selection.svelte'
   import SnagToast from '~/components/snag-toast.svelte'
@@ -24,6 +22,13 @@
   type Aimed = Target & { readonly window: Target | null }
 
   type Direction = 'up' | 'down' | 'previous' | 'next'
+
+  type Pointer = {
+    readonly type: 'down' | 'move' | 'up'
+    readonly x: number
+    readonly y: number
+    readonly button: number
+  }
 
   const MODES: readonly SnagMode[] = ['element', 'area', 'visible', 'page']
 
@@ -143,7 +148,57 @@
 
   // With an overlay on each display, the keys follow the one under the pointer.
   fromEvent(document.documentElement, 'mouseenter').subscribe(() => {
-    void getCurrentWindow().setFocus()
+    void invoke('focus')
+  })
+
+  // macOS and Windows never give the overlay the keys, so an event tap or a keyboard hook sends them to the one that should have them.
+  void listen<KeyboardEventInit & { readonly type: string }>(
+    'key',
+    ({ payload: { type, ...init } }) => {
+      dispatchEvent(new KeyboardEvent(type, init))
+    },
+  )
+
+  // On macOS the event tap sends clicks and drags, and the element pressed keeps them until the release, as pointer capture would.
+  let pressed: Element | null = null
+
+  void listen<Pointer>('pointer', ({ payload: { type, x, y, button } }) => {
+    const init = {
+      bubbles: true,
+      cancelable: true,
+      clientX: x,
+      clientY: y,
+      button,
+      pointerId: 1,
+      isPrimary: true,
+    }
+    const under = match({ type, pressed })
+      .with({ type: 'move', pressed: P.nonNullable }, () => null)
+      .otherwise(() => document.elementFromPoint(x, y))
+    const target = pressed ?? under ?? document.body
+    target.dispatchEvent(new PointerEvent(`pointer${type}`, init))
+    match({ type, button })
+      .with({ type: 'down', button: 0 }, () => {
+        target.dispatchEvent(new MouseEvent('mousedown', init))
+        pressed = target
+      })
+      .with({ type: 'down', button: 2 }, () => {
+        target.dispatchEvent(new MouseEvent('mousedown', init))
+        target.dispatchEvent(new MouseEvent('contextmenu', init))
+      })
+      .with({ type: 'up' }, () => {
+        target.dispatchEvent(new MouseEvent('mouseup', init))
+        pressed = null
+        match({ button, under })
+          .with(
+            { button: 0, under: P.when((element) => element === target) },
+            () => {
+              target.dispatchEvent(new MouseEvent('click', init))
+            },
+          )
+          .otherwise(() => undefined)
+      })
+      .otherwise(() => undefined)
   })
 </script>
 
@@ -175,13 +230,19 @@
       pinned = mode
     }}
     oncancel={cancel} />
-  <Filters />
 </div>
 
 <style lang="scss">
   :global(html),
   :global(body) {
     background: transparent !important;
+  }
+
+  /* CSS backdrop-filter cannot blur the desktop behind a transparent overlay, and flickers in macOS WebKit. */
+  :global(.bg-blur),
+  :global(.bg-blur\:soft) {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
   }
 
   /* macOS and Windows pass clicks through fully transparent pixels, so the stage keeps a faint shade to take them. */
