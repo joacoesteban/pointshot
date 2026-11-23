@@ -1,6 +1,6 @@
 <script lang="ts">
   import { invoke } from '@tauri-apps/api/core'
-  import { listen } from '@tauri-apps/api/event'
+  import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow'
   import { from, fromEvent, throttle } from 'rxjs'
   import { match, P } from 'ts-pattern'
   import Outline from '~/components/outline.svelte'
@@ -129,7 +129,10 @@
       .otherwise(() => undefined)
   }
 
-  void listen<Aimed | null>('aim', ({ payload }) => {
+  // Each overlay is sent its own copy of these events, converted to its display, and the global listen would also receive the other overlays' copies.
+  const overlay = getCurrentWebviewWindow()
+
+  void overlay.listen<Aimed | null>('aim', ({ payload }) => {
     aimed = payload
   })
 
@@ -152,7 +155,7 @@
   })
 
   // macOS and Windows never give the overlay the keys, so an event tap or a keyboard hook sends them to the one that should have them.
-  void listen<KeyboardEventInit & { readonly type: string }>(
+  void overlay.listen<KeyboardEventInit & { readonly type: string }>(
     'key',
     ({ payload: { type, ...init } }) => {
       dispatchEvent(new KeyboardEvent(type, init))
@@ -162,44 +165,47 @@
   // On macOS the event tap sends clicks and drags, and the element pressed keeps them until the release, as pointer capture would.
   let pressed: Element | null = null
 
-  void listen<Pointer>('pointer', ({ payload: { type, x, y, button } }) => {
-    const init = {
-      bubbles: true,
-      cancelable: true,
-      clientX: x,
-      clientY: y,
-      button,
-      pointerId: 1,
-      isPrimary: true,
-    }
-    const under = match({ type, pressed })
-      .with({ type: 'move', pressed: P.nonNullable }, () => null)
-      .otherwise(() => document.elementFromPoint(x, y))
-    const target = pressed ?? under ?? document.body
-    target.dispatchEvent(new PointerEvent(`pointer${type}`, init))
-    match({ type, button })
-      .with({ type: 'down', button: 0 }, () => {
-        target.dispatchEvent(new MouseEvent('mousedown', init))
-        pressed = target
-      })
-      .with({ type: 'down', button: 2 }, () => {
-        target.dispatchEvent(new MouseEvent('mousedown', init))
-        target.dispatchEvent(new MouseEvent('contextmenu', init))
-      })
-      .with({ type: 'up' }, () => {
-        target.dispatchEvent(new MouseEvent('mouseup', init))
-        pressed = null
-        match({ button, under })
-          .with(
-            { button: 0, under: P.when((element) => element === target) },
-            () => {
-              target.dispatchEvent(new MouseEvent('click', init))
-            },
-          )
-          .otherwise(() => undefined)
-      })
-      .otherwise(() => undefined)
-  })
+  void overlay.listen<Pointer>(
+    'pointer',
+    ({ payload: { type, x, y, button } }) => {
+      const init = {
+        bubbles: true,
+        cancelable: true,
+        clientX: x,
+        clientY: y,
+        button,
+        pointerId: 1,
+        isPrimary: true,
+      }
+      const under = match({ type, pressed })
+        .with({ type: 'move', pressed: P.nonNullable }, () => null)
+        .otherwise(() => document.elementFromPoint(x, y))
+      const target = pressed ?? under ?? document.body
+      target.dispatchEvent(new PointerEvent(`pointer${type}`, init))
+      match({ type, button })
+        .with({ type: 'down', button: 0 }, () => {
+          target.dispatchEvent(new MouseEvent('mousedown', init))
+          pressed = target
+        })
+        .with({ type: 'down', button: 2 }, () => {
+          target.dispatchEvent(new MouseEvent('mousedown', init))
+          target.dispatchEvent(new MouseEvent('contextmenu', init))
+        })
+        .with({ type: 'up' }, () => {
+          target.dispatchEvent(new MouseEvent('mouseup', init))
+          pressed = null
+          match({ button, under })
+            .with(
+              { button: 0, under: P.when((element) => element === target) },
+              () => {
+                target.dispatchEvent(new MouseEvent('click', init))
+              },
+            )
+            .otherwise(() => undefined)
+        })
+        .otherwise(() => undefined)
+    },
+  )
 </script>
 
 <svelte:window
