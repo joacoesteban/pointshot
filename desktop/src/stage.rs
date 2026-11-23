@@ -61,6 +61,20 @@ impl Screen {
         }
     }
 
+    // A native point on this display, in its CSS pixels.
+    fn holds(&self, point: Point) -> Option<Point> {
+        let client = self.client(point);
+        let tauri::LogicalSize { width, height } = self.size.to_logical::<f64>(self.scale);
+        Frame {
+            x: 0.,
+            y: 0.,
+            width,
+            height,
+        }
+        .contains(client)
+        .then_some(client)
+    }
+
     fn reframe(&self, frame: Frame, convert: impl Fn(Point) -> Point) -> Frame {
         let Point { x, y } = convert(Point {
             x: frame.x,
@@ -182,18 +196,9 @@ impl Stage {
     // The overlay on the display at a point in native units, and the point in its CSS pixels.
     #[cfg(target_os = "macos")]
     pub fn under(&self, point: Point) -> Option<(String, Point)> {
-        locked(&self.screens).iter().find_map(|(label, screen)| {
-            let client = screen.client(point);
-            let tauri::LogicalSize { width, height } = screen.size.to_logical::<f64>(screen.scale);
-            Frame {
-                x: 0.,
-                y: 0.,
-                width,
-                height,
-            }
-            .contains(client)
-            .then(|| (label.clone(), client))
-        })
+        locked(&self.screens)
+            .iter()
+            .find_map(|(label, screen)| screen.holds(point).map(|client| (label.clone(), client)))
     }
 
     fn close(&self, app: &AppHandle) {
@@ -271,13 +276,18 @@ impl Stage {
     }
 }
 
+// tao's monitor_from_point takes the pointer in the primary display's pixels but compares it with bounds in points on macOS, so it misses there.
+pub fn monitor(app: &AppHandle) -> Option<Monitor> {
+    let point = platform::cursor(app)?;
+    app.available_monitors()
+        .ok()?
+        .into_iter()
+        .find(|monitor| Screen::of(monitor).holds(point).is_some())
+}
+
 // The overlay under the pointer takes the keys first.
 fn home(app: &AppHandle) -> Option<Screen> {
-    let PhysicalPosition { x, y } = app.cursor_position().ok()?;
-    app.monitor_from_point(x, y)
-        .ok()
-        .flatten()
-        .map(|monitor| Screen::of(&monitor))
+    monitor(app).as_ref().map(Screen::of)
 }
 
 // The library sizes a capture in points, the desktop's CSS pixels.

@@ -8,9 +8,17 @@ mod windows;
 #[cfg(target_os = "linux")]
 pub use linux::{Accessibility, focus, tray_supported, ungrab};
 #[cfg(target_os = "macos")]
-pub use macos::{Accessibility, grab, grant, overlay, permissions, pixels_per_unit, place, ungrab};
+pub use macos::{
+    Accessibility, cursor, grab, grant, overlay, permissions, pixels_per_unit, place, ungrab,
+};
 #[cfg(target_os = "windows")]
 pub use windows::{Accessibility, focus, grab, overlay, ungrab};
+
+#[cfg(not(target_os = "macos"))]
+pub fn cursor(app: &tauri::AppHandle) -> Option<crate::tree::Point> {
+    let tauri::PhysicalPosition { x, y } = app.cursor_position().ok()?;
+    Some(crate::tree::Point { x, y })
+}
 
 // Only macOS asks for permissions to read other apps and the screen.
 #[cfg(not(target_os = "macos"))]

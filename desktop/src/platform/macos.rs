@@ -426,7 +426,8 @@ fn tapped(
 }
 
 // A key event's location is not documented, so a new event reads where the pointer is.
-fn cursor() -> Option<Point> {
+// tao reports the pointer in the primary display's pixels, which on macOS no display's bounds are measured in.
+pub fn cursor(_: &AppHandle) -> Option<Point> {
     let CGPoint { x, y } = CGEventSource::new(CGEventSourceStateID::CombinedSessionState)
         .and_then(CGEvent::new)
         .ok()?
@@ -444,7 +445,7 @@ fn key(app: &AppHandle, kind: CGEventType, event: &CGEvent) -> CallbackResult {
     let Some((key, code)) = named(code) else {
         return CallbackResult::Keep;
     };
-    let Some((label, _)) = cursor().and_then(|point| app.state::<Stage>().under(point)) else {
+    let Some((label, _)) = cursor(app).and_then(|point| app.state::<Stage>().under(point)) else {
         return CallbackResult::Keep;
     };
     let flags = event.get_flags();

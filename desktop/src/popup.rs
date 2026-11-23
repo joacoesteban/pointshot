@@ -1,5 +1,6 @@
+use crate::stage;
 use tauri::window::{Effect, EffectState, EffectsBuilder};
-use tauri::{AppHandle, Manager, PhysicalPosition, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
 
 pub const POPUP: &str = "popup";
 // The extension's popup: 420 points wide, 24 from the top right corner, and the bg-blur radius. The window fits its height to the popup.
@@ -47,8 +48,7 @@ fn open(app: &AppHandle) -> tauri::Result<()> {
 }
 
 fn corner(app: &AppHandle) -> Option<(f64, f64)> {
-    let PhysicalPosition { x, y } = app.cursor_position().ok()?;
-    let monitor = app.monitor_from_point(x, y).ok().flatten()?;
+    let monitor = stage::monitor(app)?;
     let scale = monitor.scale_factor();
     let area = monitor.work_area();
     Some((
