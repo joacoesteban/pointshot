@@ -79,6 +79,7 @@ struct Pointer {
 unsafe extern "C" {
     fn AXUIElementGetTypeID() -> core_foundation::base::CFTypeID;
     fn AXUIElementCreateApplication(pid: i32) -> ElementRef;
+    fn AXUIElementCreateSystemWide() -> ElementRef;
     fn AXUIElementGetPid(element: ElementRef, pid: *mut i32) -> i32;
     fn AXUIElementCopyElementAtPosition(
         application: ElementRef,
@@ -193,9 +194,7 @@ impl Accessibility {
     // Electron's getter does not report the flag, so an app that had it on before the pick loses it too.
     pub fn release(&self) {
         self.exposed.take().into_iter().for_each(|pid| {
-            let application =
-                unsafe { Element::wrap_under_create_rule(AXUIElementCreateApplication(pid)) };
-            manual(&application, CFBoolean::false_value());
+            manual(&application(pid), CFBoolean::false_value());
         });
     }
 
@@ -231,11 +230,7 @@ impl Accessibility {
     }
 
     fn application(&self, node: &Element) -> Option<Retained<NSRunningApplication>> {
-        let mut pid = 0;
-        match unsafe { AXUIElementGetPid(node.as_concrete_TypeRef(), &mut pid) } {
-            SUCCESS => NSRunningApplication::runningApplicationWithProcessIdentifier(pid),
-            _ => None,
-        }
+        pid_of(node).and_then(NSRunningApplication::runningApplicationWithProcessIdentifier)
     }
 
     pub fn source(&self, node: &Element) -> Source {
@@ -255,6 +250,33 @@ impl Accessibility {
 
     pub fn capture(&self, frame: Frame) -> anyhow::Result<RgbaImage> {
         crate::platform::xcap_capture(frame)
+    }
+}
+
+fn application(pid: i32) -> Element {
+    unsafe { Element::wrap_under_create_rule(AXUIElementCreateApplication(pid)) }
+}
+
+fn pid_of(node: &Element) -> Option<i32> {
+    let mut pid = 0;
+    match unsafe { AXUIElementGetPid(node.as_concrete_TypeRef(), &mut pid) } {
+        SUCCESS => Some(pid),
+        _ => None,
+    }
+}
+
+fn hit(scope: &Element, Point { x, y }: Point) -> Option<Element> {
+    let mut element: ElementRef = std::ptr::null();
+    match unsafe {
+        AXUIElementCopyElementAtPosition(
+            scope.as_concrete_TypeRef(),
+            x as f32,
+            y as f32,
+            &mut element,
+        )
+    } {
+        SUCCESS if !element.is_null() => Some(unsafe { Element::wrap_under_create_rule(element) }),
+        _ => None,
     }
 }
 
@@ -577,24 +599,21 @@ fn frame_of(
 impl Tree for Accessibility {
     type Node = Element;
 
+    // The system-wide hit test asks the window server, which skips click-through windows that the window list reports on top, such as a notch utility's transparent strip across the top of the display.
+    // The overlays are click-through too, so the window list is only the fallback for a hit that lands on Pointshot.
     fn at(&self, point: Point) -> Option<Element> {
-        let pid = self.owner_at(point)?;
-        let application =
-            unsafe { Element::wrap_under_create_rule(AXUIElementCreateApplication(pid)) };
-        self.expose(&application, pid);
-        let mut element: ElementRef = std::ptr::null();
-        match unsafe {
-            AXUIElementCopyElementAtPosition(
-                application.as_concrete_TypeRef(),
-                point.x as f32,
-                point.y as f32,
-                &mut element,
-            )
-        } {
-            SUCCESS if !element.is_null() => {
-                Some(unsafe { Element::wrap_under_create_rule(element) })
+        let system = unsafe { Element::wrap_under_create_rule(AXUIElementCreateSystemWide()) };
+        match hit(&system, point).and_then(|node| pid_of(&node).map(|pid| (node, pid))) {
+            Some((node, pid)) if pid != self.pid => {
+                self.expose(&application(pid), pid);
+                Some(node)
             }
-            _ => None,
+            _ => {
+                let pid = self.owner_at(point)?;
+                let application = application(pid);
+                self.expose(&application, pid);
+                hit(&application, point)
+            }
         }
     }
 
