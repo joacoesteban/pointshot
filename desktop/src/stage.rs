@@ -274,18 +274,12 @@ impl Stage {
                 }
                 let slices = picker.capture_displays().await?;
                 let coord_is_points = cfg!(target_os = "macos");
-                let mut backdrops = HashMap::with_capacity(screens.len());
-                for (label, screen) in &screens {
-                    if let Ok(cropped) =
-                        capture::composite_slices(screen.native_frame(), &slices, coord_is_points)
-                        && let Ok(png) =
-                            capture::encode_fast_png(&cropped.image, cropped.icc_profile.as_deref())
-                    {
-                        backdrops.insert(label.clone(), png);
-                    }
-                }
+                let screen_frames = screens
+                    .iter()
+                    .map(|(label, screen)| (label.clone(), screen.native_frame()))
+                    .collect();
                 app.state::<FreezeBuffer>()
-                    .set(slices, backdrops, coord_is_points);
+                    .set(slices, screen_frames, coord_is_points);
                 Some(uuid::Uuid::new_v4().to_string())
             }
             false => None,
@@ -399,7 +393,7 @@ fn keep(
         ),
     };
     let png = capture::encode_png(&image, effective_scale, captured.icc_profile.as_deref())?;
-    clipboard::write_png(app, &png).map_err(|error| anyhow::anyhow!(error))?;
+    clipboard::write_capture(app, &image, &png).map_err(|error| anyhow::anyhow!(error))?;
     let app_name = match source.app.as_str() {
         "" => i18n::message("screen"),
         name => name.to_string(),

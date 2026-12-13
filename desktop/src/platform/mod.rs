@@ -109,11 +109,11 @@ pub fn offstage_delay() -> std::time::Duration {
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn write_clipboard_png(app: &tauri::AppHandle, png_bytes: &[u8]) -> Result<(), String> {
+pub fn write_clipboard_rgba(
+    app: &tauri::AppHandle,
+    image: &image::RgbaImage,
+) -> Result<(), String> {
     use tauri_plugin_clipboard_manager::ClipboardExt;
-    let image = image::load_from_memory_with_format(png_bytes, image::ImageFormat::Png)
-        .map_err(|error| error.to_string())?
-        .to_rgba8();
     app.clipboard()
         .write_image(&tauri::image::Image::new(
             image.as_raw(),
@@ -121,6 +121,14 @@ pub fn write_clipboard_png(app: &tauri::AppHandle, png_bytes: &[u8]) -> Result<(
             image.height(),
         ))
         .map_err(|error| error.to_string())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn write_clipboard_png(app: &tauri::AppHandle, png_bytes: &[u8]) -> Result<(), String> {
+    let image = image::load_from_memory_with_format(png_bytes, image::ImageFormat::Png)
+        .map_err(|error| error.to_string())?
+        .to_rgba8();
+    write_clipboard_rgba(app, &image)
 }
 
 // xcap measures monitors in physical pixels, the units Windows frames are in, so each slice maps one to one onto the frame.

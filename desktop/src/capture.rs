@@ -263,6 +263,7 @@ pub fn composite_slices(
 
 struct FrozenSession {
     slices: Vec<DisplaySlice>,
+    screens: HashMap<String, Frame>,
     backdrops: HashMap<String, Vec<u8>>,
     coord_is_points: bool,
 }
@@ -280,12 +281,13 @@ impl FreezeBuffer {
     pub fn set(
         &self,
         slices: Vec<DisplaySlice>,
-        backdrops: HashMap<String, Vec<u8>>,
+        screens: HashMap<String, Frame>,
         coord_is_points: bool,
     ) {
         *self.state() = Some(FrozenSession {
             slices,
-            backdrops,
+            screens,
+            backdrops: HashMap::new(),
             coord_is_points,
         });
     }
@@ -309,10 +311,18 @@ impl FreezeBuffer {
         )
     }
 
+    // Backdrops encode lazily inside the async protocol's blocking pool so opening the overlays never waits for every display's PNG.
     pub fn backdrop(&self, label: &str) -> Option<Vec<u8>> {
-        self.state()
-            .as_ref()
-            .and_then(|FrozenSession { backdrops, .. }| backdrops.get(label).cloned())
+        let mut guard = self.state();
+        let session = guard.as_mut()?;
+        if let Some(cached) = session.backdrops.get(label) {
+            return Some(cached.clone());
+        }
+        let &screen = session.screens.get(label)?;
+        let cropped = composite_slices(screen, &session.slices, session.coord_is_points).ok()?;
+        let png = encode_fast_png(&cropped.image, cropped.icc_profile.as_deref()).ok()?;
+        session.backdrops.insert(label.to_string(), png.clone());
+        Some(png)
     }
 
     // Answers only `/freeze/<label>`, so the caller can hand every other path to the shot store.
@@ -585,16 +595,21 @@ mod tests {
         assert!(!buffer.is_active());
         assert!(buffer.crop(frame(0., 0., 1., 1.)).is_none());
 
-        let backdrop = encode_fast_png(&gradient(2, 2), None).unwrap();
+        let display = frame(0., 0., 10., 10.);
         buffer.set(
-            vec![slice(frame(0., 0., 10., 10.), 2.0, RED, None)],
-            HashMap::from([("overlay-0".to_string(), backdrop.clone())]),
+            vec![slice(display, 2.0, RED, Some(b"p3"))],
+            HashMap::from([("overlay-0".to_string(), display)]),
             true,
         );
         assert!(buffer.is_active());
         let captured = buffer.crop(frame(1., 1., 2., 3.)).unwrap().unwrap();
         assert_eq!(captured.image.dimensions(), (4, 6));
-        assert_eq!(buffer.backdrop("overlay-0"), Some(backdrop.clone()));
+        let backdrop = buffer.backdrop("overlay-0").unwrap();
+        let reader = png::Decoder::new(Cursor::new(&backdrop))
+            .read_info()
+            .unwrap();
+        assert_eq!((reader.info().width, reader.info().height), (20, 20));
+        assert_eq!(reader.info().icc_profile.as_deref(), Some(&b"p3"[..]));
 
         let found = buffer
             .protocol_response(&request(
