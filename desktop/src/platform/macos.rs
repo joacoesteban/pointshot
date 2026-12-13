@@ -245,6 +245,7 @@ pub struct Accessibility {
     pid: i32,
     system: Element,
     clips: RefCell<Vec<(Element, Clip)>>,
+    roles: RefCell<Vec<(Element, String)>>,
     checked: RefCell<HashSet<i32>>,
     exposed: RefCell<HashSet<i32>>,
     just_exposed: Cell<bool>,
@@ -285,6 +286,21 @@ fn is_surface(role: &str) -> bool {
     matches!(
         role,
         "AXWindow" | "AXApplication" | "AXMenu" | "AXPopover" | "AXSheet" | "AXHelpTag"
+    )
+}
+
+// Containers that expose AXVisibleChildren for virtualized or scrolled content, avoiding a wasted query on every other node.
+fn supports_visible_children(role: &str) -> bool {
+    matches!(
+        role,
+        "AXTable"
+            | "AXOutline"
+            | "AXList"
+            | "AXBrowser"
+            | "AXGrid"
+            | "AXScrollArea"
+            | "AXWebArea"
+            | "AXLayoutArea"
     )
 }
 
@@ -397,6 +413,7 @@ impl Accessibility {
                     pid: std::process::id() as i32,
                     system,
                     clips: RefCell::default(),
+                    roles: RefCell::default(),
                     checked: RefCell::default(),
                     exposed: RefCell::default(),
                     just_exposed: Cell::default(),
@@ -462,15 +479,33 @@ impl Accessibility {
     }
 
     // Electron builds its accessibility tree only for a client that sets this on the application, about a second after it does.
-    // An app whose tree is already there, or that timed out during probing, is left alone so its flag is never clobbered.
+    // An app whose tree is already there is left alone; an unresponsive probe is not cached so a busy or App-Napped app can be probed again.
     fn expose(&self, application: &Element, pid: i32, hit_node: Option<&Element>) {
-        let first = self.checked.borrow_mut().insert(pid);
-        if !first || self.probe(application, hit_node) != Probe::Unpopulated {
+        if self.checked.borrow().contains(&pid) {
             return;
         }
-        if manual(application, CFBoolean::true_value()) == SUCCESS {
-            self.exposed.borrow_mut().insert(pid);
-            self.just_exposed.set(true);
+        match self.probe(application, hit_node) {
+            Probe::Unresponsive => {}
+            Probe::Populated => {
+                self.checked.borrow_mut().insert(pid);
+            }
+            Probe::Unpopulated => {
+                self.checked.borrow_mut().insert(pid);
+                if manual(application, CFBoolean::true_value()) == SUCCESS {
+                    self.exposed.borrow_mut().insert(pid);
+                    self.just_exposed.set(true);
+                }
+            }
+        }
+    }
+
+    fn record_role(&self, node: &Element, role: &str) {
+        if role.is_empty() {
+            return;
+        }
+        let mut roles = self.roles.borrow_mut();
+        if !roles.iter().any(|(element, _)| element == node) {
+            roles.push((node.clone(), role.to_owned()));
         }
     }
 
@@ -482,6 +517,7 @@ impl Accessibility {
                 return Probe::Unresponsive;
             };
             let role = text_of(role);
+            self.record_role(node, &role);
             if role == "AXWebArea" {
                 return Probe::Populated;
             }
@@ -491,7 +527,9 @@ impl Accessibility {
                 match self.attribute_raw(&parent, "AXRole") {
                     Err(CANNOT_COMPLETE) => return Probe::Unresponsive,
                     Ok(role) => {
-                        if !top(&text_of(Some(role))) {
+                        let role = text_of(Some(role));
+                        self.record_role(&parent, &role);
+                        if !top(&role) {
                             return Probe::Populated;
                         }
                     }
@@ -522,6 +560,7 @@ impl Accessibility {
         else {
             return Probe::Unpopulated;
         };
+        self.record_role(&window, "AXWindow");
         let mut queue = VecDeque::from([(window, 0)]);
         let mut visited = 0;
         while let Some((node, depth)) = queue.pop_front() {
@@ -529,26 +568,27 @@ impl Accessibility {
                 return Probe::Populated;
             }
             visited += 1;
+            let role = match depth > 0 {
+                true => match self.attribute_raw(&node, "AXRole") {
+                    Err(CANNOT_COMPLETE) => return Probe::Unresponsive,
+                    Ok(role) => {
+                        let role = text_of(Some(role));
+                        self.record_role(&node, &role);
+                        Some(role)
+                    }
+                    Err(_) => None,
+                },
+                false => None,
+            };
             let children = match self.children_raw(&node) {
                 Ok(children) => children,
                 Err(CANNOT_COMPLETE) => return Probe::Unresponsive,
                 Err(_) => Vec::new(),
             };
-            if !children.is_empty() {
-                if depth + 1 >= PROBE_DEPTH {
-                    return Probe::Populated;
-                }
-                if depth > 0 {
-                    match self.attribute_raw(&node, "AXRole") {
-                        Err(CANNOT_COMPLETE) => return Probe::Unresponsive,
-                        Ok(role) => {
-                            if text_of(Some(role)) == "AXWebArea" {
-                                return Probe::Populated;
-                            }
-                        }
-                        Err(_) => {}
-                    }
-                }
+            if !children.is_empty()
+                && (depth + 1 >= PROBE_DEPTH || role.as_deref() == Some("AXWebArea"))
+            {
+                return Probe::Populated;
             }
             queue.extend(
                 children
@@ -582,6 +622,7 @@ impl Accessibility {
 
     pub fn clear_cache(&self) {
         self.clips.borrow_mut().clear();
+        self.roles.borrow_mut().clear();
     }
 
     pub fn release(&self) {
@@ -608,13 +649,15 @@ impl Accessibility {
         }
         let [role, position, size, parent] =
             self.read(node, ["AXRole", "AXPosition", "AXSize", "AXParent"]);
+        let role = text_of(role);
+        self.record_role(node, &role);
         let raw_frame = rect_of(position.as_ref(), size.as_ref());
         let above = |parent: Option<CFType>| {
             element_of(parent).map_or(Clip::Unbounded, |parent| {
                 self.clip_bounds(&parent, depth + 1)
             })
         };
-        let clip = match text_of(role).as_str() {
+        let clip = match role.as_str() {
             "AXApplication" | "AXHelpTag" => Clip::Unbounded,
             "AXWindow" | "AXMenu" | "AXPopover" | "AXSheet" => {
                 raw_frame.map_or(Clip::Unbounded, |rect| Clip::Unbounded.intersect(rect))
@@ -649,18 +692,26 @@ impl Accessibility {
         self.attribute_raw(node, name).ok()
     }
 
-    // Queries AXVisibleChildren first so huge tables and web areas never materialize off-screen AXChildren;
-    // falls back to AXChildren only when AXVisibleChildren is empty or unsupported, never after a timeout.
+    // Queries AXVisibleChildren only for containers that expose it (or whose role is not cached yet)
+    // so regular nodes take a single IPC while huge tables and web areas never materialize off-screen AXChildren.
     fn children_raw(&self, node: &Element) -> Result<Vec<Element>, i32> {
-        match self.attribute_raw(node, "AXVisibleChildren") {
-            Ok(value) => {
-                let visible = elements_of(Some(value));
-                if !visible.is_empty() {
-                    return Ok(visible);
+        let try_visible = self
+            .roles
+            .borrow()
+            .iter()
+            .find(|(element, _)| element == node)
+            .is_none_or(|(_, role)| supports_visible_children(role));
+        if try_visible {
+            match self.attribute_raw(node, "AXVisibleChildren") {
+                Ok(value) => {
+                    let visible = elements_of(Some(value));
+                    if !visible.is_empty() {
+                        return Ok(visible);
+                    }
                 }
+                Err(ATTRIBUTE_UNSUPPORTED | NOT_IMPLEMENTED | NO_VALUE) => {}
+                Err(error) => return Err(error),
             }
-            Err(ATTRIBUTE_UNSUPPORTED | NOT_IMPLEMENTED | NO_VALUE) => {}
-            Err(error) => return Err(error),
         }
         match self.attribute_raw(node, "AXChildren") {
             Ok(value) => Ok(elements_of(Some(value))),
@@ -1359,7 +1410,9 @@ impl Tree for Accessibility {
 
     fn parent(&self, node: &Element) -> Option<Element> {
         let parent = self.attribute(node, "AXParent")?.downcast::<Element>()?;
-        match self.text(&parent, "AXRole").as_str() {
+        let role = self.text(&parent, "AXRole");
+        self.record_role(&parent, &role);
+        match role.as_str() {
             "AXApplication" => None,
             _ => Some(parent),
         }
@@ -1382,6 +1435,8 @@ impl Tree for Accessibility {
                 "AXParent",
             ],
         );
+        let role = text_of(role);
+        self.record_role(node, &role);
         let Some(frame) = rect_of(position.as_ref(), size.as_ref()).filter(Frame::rendered) else {
             return Bounds::Empty;
         };
@@ -1391,7 +1446,7 @@ impl Tree for Accessibility {
         let Some(frame) = apply_visible(frame, visible) else {
             return Bounds::Clipped;
         };
-        match (is_surface(&text_of(role)), element_of(parent)) {
+        match (is_surface(&role), element_of(parent)) {
             (false, Some(parent)) => match self.clip_bounds(&parent, 0).apply(frame) {
                 Some(clipped) => Bounds::Visible(clipped),
                 None => Bounds::Clipped,
@@ -1516,6 +1571,25 @@ mod tests {
             Some(rect(0., 100., 400., 20.))
         );
         assert_eq!(apply_visible(frame, Some(rect(0., 200., 400., 300.))), None);
+    }
+
+    #[test]
+    fn visible_children_targets_virtualized_containers() {
+        for role in [
+            "AXTable",
+            "AXOutline",
+            "AXList",
+            "AXBrowser",
+            "AXGrid",
+            "AXScrollArea",
+            "AXWebArea",
+            "AXLayoutArea",
+        ] {
+            assert!(supports_visible_children(role), "{role}");
+        }
+        for role in ["AXWindow", "AXGroup", "AXButton", "AXRow", "AXToolbar", ""] {
+            assert!(!supports_visible_children(role), "{role}");
+        }
     }
 
     #[test]
