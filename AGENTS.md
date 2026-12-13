@@ -115,18 +115,25 @@ cannot decrypt the profile; never run these tasks unless asked.
   enabling `AXManualAccessibility` so already-enabled apps are never turned
   off on `release`, pre-exposing the frontmost app on session start and
   scheduling a delayed re-aim when a new app is exposed. The tree lives on
-  one thread in `src/picker.rs`;
-  `src/stage.rs` opens a transparent overlay on each display and converts its
+  one thread in `src/picker.rs`; `src/stage.rs` pre-warms a hidden transparent
+  overlay per display (syncing on startup, capture, and macOS
+  `NSApplicationDidChangeScreenParametersNotification`), emits `session`/`reset`
+  payloads with initial OS modifier state (`platform::modifiers`), and converts
   CSS pixels to the platform's units. The overlays take their input without
   ever activating Pointshot, so the app the user is in, or switches to, stays
-  active: on macOS a session event tap aims straight in Rust on hover and
-  sends keys, clicks and coalesced drags to the overlay under the pointer,
-  which replays them as DOM events; on Windows a window that never activates
-  gets its keys from a low-level keyboard hook; on Linux the overlay grabs the
-  keyboard. The UI in `desktop/ui` is Svelte
-  built by `desktop/vite.config.ts`, which resolves `~/` to the repository and swaps
+  active: on macOS a session event tap aims straight in Rust on hover, swallows
+  stray keys (passing through `Cmd+Tab` and modifier changes), and sends arrows,
+  `Space`, `1`–`4`, clicks and coalesced pointer moves to the overlay under the
+  pointer, which replays them as DOM events; on Windows a window that never
+  activates gets its keys from a low-level keyboard hook that swallows stray
+  keys; on Linux the overlay grabs the keyboard. Right-click cancels in every
+  mode, and `1`–`4` switches modes. The UI in `desktop/ui` is Svelte built by
+  `desktop/vite.config.ts`, which resolves `~/` to the repository and swaps
   `wxt/browser` for `ui/browser.ts`, so the overlay renders the extension's
-  `Outline` and `SnagToast` and reads the extension's copy, with `ui/locales`
+  `Outline` and `SnagToast`, desktop Area-mode precision tools
+  (`ui/area-selection.svelte` + `lib/area-drag.ts`: dimensions badge, magnified
+  pixel loupe from frozen frame or macOS `sample_loupe`, `Space`-drag move,
+  `Shift`-square lock), and reads the extension's copy, with `ui/locales`
   overriding the lines that speak of pages or sites. The main window is the
   extension's options page, opening on its library, with the desktop's Capture
   button, permissions panel and app settings (`ui/desktop-settings.svelte`) in
@@ -176,10 +183,14 @@ cannot decrypt the profile; never run these tasks unless asked.
   `ActivationPolicy::Accessory` (unless "Show in Dock" is enabled) and
   reopening switches back to `Regular`; `tauri-plugin-single-instance` focuses
   the existing library on relaunch and `tauri-plugin-autostart` provides Launch
-  at Login (`--background`). A capture made with the library closed shows the
-  extension's toast in a small window of its own (`ui/toast.svelte`), and a
-  click on it opens the capture in the extension's editor through the options
-  page's `opening` prop, which the popup's previews go through too. On macOS a capture first checks the Accessibility and
+  at Login (`--background`). A capture made with the library closed shows a
+  reusable floating quick-overlay card (`src/toast.rs`, `ui/toast.svelte`,
+  non-activating via `platform::floating`) that updates on back-to-back
+  captures, pauses auto-dismiss while hovered, and offers a thumbnail preview
+  with Annotate, Save, Copy, Pin on screen (`ui/pin.svelte`), native file
+  drag-out (`platform::start_drag`), and Dismiss. Opening a capture in the
+  editor goes through the options page's `opening` prop, which the popup's
+  previews go through too. On macOS a capture first checks the Accessibility and
   Screen Recording permissions (`src/permissions.rs`); with either missing it
   opens the library, whose `ui/permissions.svelte` asks for them. CI does not
   check the Rust: `mise run desktop:check` runs rustfmt, clippy and its tests,

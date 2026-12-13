@@ -120,5 +120,35 @@
   },
   "freezeFrameHelp": {
     "message": "Capture a still frame when picking starts so menus, tooltips, and animations stay frozen."
+  },
+  "annotate": {
+    "message": "Annotate"
+  },
+  "save": {
+    "message": "Save"
+  },
+  "copy": {
+    "message": "Copy"
+  },
+  "pin": {
+    "message": "Pin on screen"
+  },
+  "dragFile": {
+    "message": "Drag image"
+  },
+  "dismiss": {
+    "message": "Dismiss"
+  },
+  "copied": {
+    "message": "Copied"
+  },
+  "saved": {
+    "message": "Saved"
+  },
+  "unpin": {
+    "message": "Close pinned screenshot"
+  },
+  "hintAreaTools": {
+    "message": "Space to move · Shift for square"
   }
 }
