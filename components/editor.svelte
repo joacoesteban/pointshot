@@ -129,9 +129,11 @@
     `${String((part / whole) * 100)}%`
 
   // svelte-ignore state_referenced_locally
-  void Img.bitmap(Img.dataUrlToBlob(image)).map((loaded) => {
-    bitmap = loaded
-  })
+  void Img.urlToBlob(image)
+    .andThen((blob) => Img.bitmap(blob))
+    .map((loaded) => {
+      bitmap = loaded
+    })
 
   $effect(() => {
     match({ canvas, bitmap, context: canvas?.getContext('2d') })

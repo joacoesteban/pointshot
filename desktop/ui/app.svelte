@@ -1,87 +1,77 @@
 <script lang="ts">
   import { invoke } from '@tauri-apps/api/core'
   import { listen } from '@tauri-apps/api/event'
-  import { okAsync } from 'neverthrow'
+  import { ResultAsync } from 'neverthrow'
   import toast from 'svelte-french-toast'
-  import { match } from 'ts-pattern'
+  import { match, P } from 'ts-pattern'
   import Button from '~/components/button.svelte'
   import Options from '~/components/options.svelte'
-  import { Failure } from '~/lib/failure'
   import { t } from '~/lib/i18n'
-  import { Img } from '~/lib/image'
   import type { Shot } from '~/lib/shot'
-  import { ShotLibrary } from '~/lib/shot-library'
   import type { Opening } from '~/lib/shot-viewer'
   import type { OptionsView } from '~/messages'
-  import { say } from './browser'
+  import DesktopSettings from './desktop-settings.svelte'
   import Permissions from './permissions.svelte'
-  import { Shortcut } from './shortcut'
   import ShortcutDialog from './shortcut-dialog.svelte'
-  import { show, tray } from './tray'
 
-  type Captured = {
-    readonly image: string
-    readonly width: number
-    readonly height: number
-    readonly app: string
-    readonly title: string
+  type OpenShot = {
+    readonly id: string
+    readonly view: 'preview' | 'editor'
   }
 
-  // Files the captures; the options page's own library refreshes on the revision each save announces.
-  const library = new ShotLibrary()
+  type Pending = {
+    readonly view: OptionsView | null
+    readonly openShot: OpenShot | null
+    readonly failed: string | null
+  }
 
-  // The latest capture's save, which a click on the toast may outrun.
-  let latest = okAsync<Shot | null, Error>(null)
   let opening = $state.raw<Opening | null>(null)
 
-  // The app already put the image on the clipboard, so the window only files it.
-  void listen<Captured>(
-    'captured',
-    ({ payload: { image, width, height, app, title } }) => {
-      latest = Img.thumbnail(Img.dataUrlToBlob(image))
-        .andThen((thumbnail) =>
-          library.save({
-            url: `app:${encodeURIComponent(
-              match(app)
-                .with('', () => say('screen'))
-                .otherwise((app) => app),
-            )}`,
-            title,
-            width,
-            height,
-            createdAt: Date.now(),
-            thumbnail,
-            image,
-          }),
-        )
-        .map(([shot]) => shot ?? null)
-      void latest.match(() => toast.success(t('copied')), Failure.report)
-    },
-  )
-
-  // The toast after a capture made with the library hidden opens that capture in the editor.
-  void listen('edit', () => {
-    show('library')
-    void latest.map((shot) => {
+  const openShot = ({ id, view }: OpenShot) => {
+    location.hash = 'library'
+    void ResultAsync.fromPromise(
+      invoke<Shot | null>('get_shot', { id }),
+      String,
+    ).map((shot) => {
       opening = match(shot)
-        .with(null, () => null)
-        .otherwise((shot) => ({ shot, view: 'editor' }) as const)
+        .with(P.nonNullable, (shot) => ({ shot, view }))
+        .otherwise(() => null)
     })
+  }
+
+  const drainPending = () => {
+    void ResultAsync.fromPromise(
+      invoke<Pending | null>('take_pending'),
+      String,
+    ).map((pending) => {
+      match(pending)
+        .with(P.nonNullable, ({ view, openShot: target, failed }) => {
+          match(view)
+            .with(P.string, (view) => {
+              location.hash = view
+            })
+            .otherwise(() => undefined)
+          match(target)
+            .with(P.nonNullable, openShot)
+            .otherwise(() => undefined)
+          match(failed)
+            .with(P.string, (error) => {
+              toast.error(t('couldNotSnag', error))
+            })
+            .otherwise(() => undefined)
+        })
+        .otherwise(() => undefined)
+    })
+  }
+
+  drainPending()
+
+  // Rust saves captures directly to disk and bumps shotsRevision; the library refreshes on that change.
+  void listen<string>('captured', () => {
+    toast.success(t('copied'))
   })
 
-  // The popup previews its shots and opens its settings here, as the extension's opens the options page.
-  void listen<Shot>('open', ({ payload: shot }) => {
-    show('library')
-    opening = { shot, view: 'preview' }
-  })
-
-  void listen<OptionsView>('options', ({ payload }) => {
-    show(payload)
-  })
-
-  void listen<string>('failed', ({ payload }) => {
-    toast.error(t('couldNotSnag', payload))
-  })
+  void listen('pending', drainPending)
 
   // The options page reloads the shortcuts once the promise its button got settles.
   let recording = $state<(() => void) | null>(null)
@@ -90,9 +80,6 @@
     new Promise<void>((resolve) => {
       recording = resolve
     })
-
-  void Shortcut.restore()
-  void tray()
 </script>
 
 <Options
@@ -121,5 +108,8 @@
           recording = null
         }} />
     {/if}
+  {/snippet}
+  {#snippet desktop()}
+    <DesktopSettings />
   {/snippet}
 </Options>

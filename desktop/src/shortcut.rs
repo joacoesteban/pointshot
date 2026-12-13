@@ -1,11 +1,12 @@
+use crate::config::{ACTIONS, Config};
 use crate::platform;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Shortcut};
 
-// The extension's pick shortcut, keyed by its action, until the window restores the ones recorded in its settings.
+// The extension's pick shortcut, keyed by its action, for a config that has never recorded one.
 pub const DEFAULT: (&str, &str) = ("element", "Alt+Shift+KeyS");
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -95,7 +96,18 @@ impl Hotkey {
         Ok(())
     }
 
+    // A shortcut another app holds is skipped, leaving the rest registered.
+    pub fn restore(&self, app: &AppHandle, saved: &BTreeMap<String, String>) {
+        saved
+            .iter()
+            .filter(|(_, accelerator)| !accelerator.is_empty())
+            .for_each(|(action, accelerator)| {
+                self.set(app, action, accelerator).ok();
+            });
+    }
+
     // Re-maps registered physical shortcuts after a macOS keyboard layout switch.
+    #[cfg(target_os = "macos")]
     pub fn rebind(&self, app: &AppHandle) {
         let snapshot: Vec<(String, Shortcut)> = self
             .shortcuts()
@@ -159,13 +171,33 @@ impl Hotkey {
 }
 
 #[tauri::command]
+pub fn get_shortcuts(config: State<'_, Config>) -> BTreeMap<String, String> {
+    config.shortcuts()
+}
+
+#[tauri::command]
 pub fn set_shortcut(
     app: AppHandle,
     hotkey: State<'_, Hotkey>,
+    config: State<'_, Config>,
     action: String,
     accelerator: String,
-) -> Result<(), String> {
-    hotkey.set(&app, &action, &accelerator)
+) -> Result<BTreeMap<String, String>, String> {
+    if !ACTIONS.contains(&action.as_str()) {
+        return Err(format!("unknown shortcut action: {action}"));
+    }
+    let previous = config.shortcuts().remove(&action).unwrap_or_default();
+    hotkey.set(&app, &action, &accelerator)?;
+    let updated = match config.set_shortcut(&action, &accelerator) {
+        Ok(updated) => updated,
+        Err(error) => {
+            hotkey.set(&app, &action, &previous).ok();
+            return Err(error);
+        }
+    };
+    crate::tray::refresh(&app).ok();
+    app.emit("shortcuts-changed", &updated).ok();
+    Ok(updated)
 }
 
 #[tauri::command]

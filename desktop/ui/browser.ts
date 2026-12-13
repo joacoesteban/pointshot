@@ -1,3 +1,5 @@
+import { invoke } from '@tauri-apps/api/core'
+import { listen } from '@tauri-apps/api/event'
 import { openUrl } from '@tauri-apps/plugin-opener'
 import { match, P } from 'ts-pattern'
 import en from '~/public/_locales/en/messages.json'
@@ -5,7 +7,7 @@ import es from '~/public/_locales/es/messages.json'
 import desktopEn from './locales/en.json'
 import desktopEs from './locales/es.json'
 import tauri from '../tauri.conf.json'
-import { COMMANDS, Shortcut } from './shortcut'
+import { COMMANDS, DEFAULT_SHORTCUTS, Shortcut } from './shortcut'
 
 type Message = {
   readonly message: string
@@ -38,16 +40,11 @@ const fill = (
       (whole, index: string) => substitutions[Number(index) - 1] ?? whole,
     )
 
-type Changes = Record<string, { oldValue: unknown; newValue: unknown }>
+type Changes = Record<string, { oldValue?: unknown; newValue?: unknown }>
 
 type Listener = (changes: Changes, area: string) => void
 
 const listeners = new Set<Listener>()
-
-const parse = (raw: string | null): unknown =>
-  match(raw)
-    .with(P.string, (raw) => JSON.parse(raw) as unknown)
-    .otherwise(() => undefined)
 
 const notify = (changes: Changes) => {
   listeners.forEach((listener) => {
@@ -55,15 +52,9 @@ const notify = (changes: Changes) => {
   })
 }
 
-// localStorage tells the origin's other windows about a write, which is what storage.onChanged tells extension pages.
-addEventListener('storage', ({ key, oldValue, newValue }) => {
-  match(key)
-    .with(P.string, (key) => {
-      notify({
-        [key]: { oldValue: parse(oldValue), newValue: parse(newValue) },
-      })
-    })
-    .otherwise(() => undefined)
+// Rust broadcasts storage writes to every open window, mirroring extension storage.onChanged.
+void listen<Changes>('storage-changed', ({ payload }) => {
+  notify(payload)
 })
 
 const getMessage = (key: string, substitutions: readonly string[] = []) =>
@@ -75,16 +66,16 @@ export const browser = {
   i18n: { getMessage },
   runtime: { getManifest: () => ({ version: tauri.version }) },
   commands: {
-    getAll: () => {
-      const shortcuts = Shortcut.all()
-      return Promise.resolve(
-        COMMANDS.map(({ command, action, description }) => ({
-          name: command,
-          description: getMessage(description),
-          shortcut: Shortcut.label(shortcuts[action]),
-        })),
-      )
-    },
+    getAll: () =>
+      Shortcut.all()
+        .unwrapOr(DEFAULT_SHORTCUTS)
+        .then((shortcuts) =>
+          COMMANDS.map(({ command, action, description }) => ({
+            name: command,
+            description: getMessage(description),
+            shortcut: Shortcut.label(shortcuts[action]),
+          })),
+        ),
   },
   tabs: {
     create: ({ url }: { readonly url: string }) => openUrl(url),
@@ -95,21 +86,14 @@ export const browser = {
   },
   storage: {
     local: {
-      get: (key: string) =>
-        Promise.resolve({ [key]: parse(localStorage.getItem(key)) }),
-      // A full localStorage throws, which the promise turns into a rejection.
-      set: (items: Readonly<Record<string, unknown>>) =>
-        new Promise<void>((resolve) => {
-          const changes = Object.fromEntries(
-            Object.entries(items).map(([key, newValue]) => {
-              const oldValue = parse(localStorage.getItem(key))
-              localStorage.setItem(key, JSON.stringify(newValue))
-              return [key, { oldValue, newValue }]
-            }),
-          )
-          notify(changes)
-          resolve()
+      get: (keys: string | readonly string[]) =>
+        invoke<Record<string, unknown>>('storage_get', {
+          keys: match(keys)
+            .with(P.string, (key) => [key])
+            .otherwise((list) => [...list]),
         }),
+      set: (items: Readonly<Record<string, unknown>>) =>
+        invoke('storage_set', { items }).then(() => undefined),
     },
     onChanged: {
       addListener: (listener: Listener) => {

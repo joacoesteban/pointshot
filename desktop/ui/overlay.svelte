@@ -10,7 +10,6 @@
   import type { Frame } from '~/lib/frame'
   import { t } from '~/lib/i18n'
   import type { Area } from '~/lib/region'
-  import { SettingsStore, type Settings } from '~/lib/settings'
   import { themeController } from '~/lib/theme-controller'
 
   type Target = {
@@ -41,13 +40,8 @@
       .otherwise(() => 'element'),
   )
   let marquee = $state.raw<Area | null>(null)
-  let density = $state<Settings['density']>('device')
   let width = $state(innerWidth)
   let height = $state(innerHeight)
-
-  SettingsStore.changes().subscribe((settings) => {
-    density = settings.density
-  })
 
   const mode = $derived(
     match(Chord.mode({ held, pinned, marquee }))
@@ -89,7 +83,6 @@
   const send = ({ left, top, width, height }: Area) => {
     void invoke('pick', {
       frame: { x: left, y: top, width, height },
-      density,
     })
   }
 

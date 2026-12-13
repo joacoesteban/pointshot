@@ -116,29 +116,40 @@ cannot decrypt the profile; never run these tasks unless asked.
   `Outline` and `SnagToast` and reads the extension's copy, with `ui/locales`
   overriding the lines that speak of pages or sites. The main window is the
   extension's options page, opening on its library, with the desktop's Capture
-  button and permissions panel in its `toolbar` and `notice` slots; the
-  browser shim answers what the page asks of the browser, and the config sets
-  the extension's build flags. The config also swaps `messages/index.ts` for
-  `ui/messages.ts`, which answers the library's messages with `ShotStore` in
-  the window's own IndexedDB, and `lib/clipboard.ts` for `ui/clipboard.ts`,
-  which copies through the app. `ui/browser.ts` keeps `storage.local` in
-  localStorage. Downloads with a folder or Save As go to `src/download.rs`,
-  and the overlay sends the resolution setting with each pick, so a Standard
-  capture is scaled to one pixel per point before the clipboard. Each capture
-  reaches the library as a `captured` event, filed under `app:<name>`, which
-  `siteOf` reads as the app's name, and titled by its window. The extension's
-  commands work from anywhere: its four captures open the overlay pinned to
-  their mode, and its popup toggle shows or hides the extension's popup in a
-  window of its own (`ui/popup.svelte`, `src/popup.rs`), which fits its height
-  to the popup, moves when dragged, hides during a capture, and sends its
-  previews and settings to the main window. Picking has
-  Alt+Shift+S, the extension's shortcut, and the settings' Change shortcuts
-  records the others (`ui/shortcut.ts`, `src/shortcut.rs`, keyed by action),
-  which the window keeps in localStorage and registers again at launch. The
-  tray (`ui/tray.ts`, the menu bar on macOS) lists the same commands and
-  reopens the library; closing the window only hides it, since the hidden
-  window still files the captures, except on a Linux desktop without a tray,
-  where it quits. A capture made with it hidden shows the
+  button, permissions panel and app settings (`ui/desktop-settings.svelte`) in
+  its `toolbar`, `notice` and `desktop` slots; the browser shim answers what
+  the page asks of the browser, and the config sets the extension's build
+  flags. Settings and shortcuts live in a Rust-owned `config.json` under
+  `app_data_dir()` (`src/config.rs`), which `ui/browser.ts` and `ui/shortcut.ts`
+  access over IPC and stay synchronized with via `storage-changed` events. The
+  config also swaps `messages/index.ts` for `ui/messages.ts`, which wraps the
+  Rust disk-backed `ShotStore` (`src/store.rs`, saving PNGs, WebP thumbnails
+  and `index.json` under `app_data_dir()/shots/` and serving images over the
+  custom `shot://` protocol), and `lib/clipboard.ts` for `ui/clipboard.ts`,
+  which copies through the app. Downloads with a folder or Save As go to
+  `src/download.rs`, reading `shot://` PNGs straight from disk, and
+  `src/stage.rs` reads the resolution and limit directly from `Config`, scaling
+  Standard captures to one pixel per point before copying to the clipboard and
+  saving directly to `ShotStore` under `app:<name>` (which `siteOf` reads as
+  the app's name), titled by its window, and bumping `shotsRevision`. The
+  extension's commands work from anywhere: its four captures open the overlay
+  pinned to their mode, and its popup toggle shows or hides the extension's
+  popup in a window of its own (`ui/popup.svelte`, `src/popup.rs`), which fits
+  its height to the popup, moves when dragged, hides during a capture, and
+  opens previews and settings in the main window through `src/window.rs`.
+  Picking defaults to Alt+Shift+S only when unset in `config.json`, and `setup`
+  registers only the user's saved shortcuts (`src/shortcut.rs`); the settings'
+  Change shortcuts dialog records the others and updates the tray. The tray
+  (`src/tray.rs`, localized via `src/i18n.rs`, the menu bar on macOS) is owned
+  by Rust so it works without the main WebView. Closing the main library window
+  destroys its WebView while keeping the app alive in the tray (via
+  `RunEvent::ExitRequested`), except on a Linux desktop without a tray, where
+  it quits; `src/window.rs` recreates it on demand with queued `take_pending`
+  state. On macOS, closing the library switches the app to
+  `ActivationPolicy::Accessory` (unless "Show in Dock" is enabled) and
+  reopening switches back to `Regular`; `tauri-plugin-single-instance` focuses
+  the existing library on relaunch and `tauri-plugin-autostart` provides Launch
+  at Login (`--background`). A capture made with the library closed shows the
   extension's toast in a small window of its own (`ui/toast.svelte`), and a
   click on it opens the capture in the extension's editor through the options
   page's `opening` prop, which the popup's previews go through too. On macOS a capture first checks the Accessibility and

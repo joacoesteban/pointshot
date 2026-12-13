@@ -1,31 +1,41 @@
 import { invoke } from '@tauri-apps/api/core'
 import { ResultAsync } from 'neverthrow'
-import { SnagDB } from '~/background/db'
-import { ShotStore } from '~/background/shot-store'
-import { DownloadError, toError } from '~/lib/errors'
+import { DownloadError, StorageError, toError } from '~/lib/errors'
 import { ReplyCodec } from '~/lib/reply'
-import { SettingsStore } from '~/lib/settings'
-import type { NewShot } from '~/lib/shot'
-import { ShotRevision } from '~/lib/shot-revision'
+import type { NewShot, Saved, Shot } from '~/lib/shot'
 import type { FileDownload } from '~/messages'
 
-// The extension's library messages, answered in the window itself: the webview keeps the same Dexie database the background does.
-const store = new ShotStore(new SnagDB())
-
-export const listShots = () => ReplyCodec.encode(store.list())
+export const listShots = () =>
+  ReplyCodec.encode(
+    ResultAsync.fromPromise(
+      invoke<Shot[]>('list_shots'),
+      toError(StorageError),
+    ),
+  )
 
 export const saveShot = (shot: NewShot) =>
   ReplyCodec.encode(
-    SettingsStore.load()
-      .andThen(({ limit }) => store.save(shot, limit))
-      .andThen(ShotRevision.announced),
+    ResultAsync.fromPromise(
+      invoke<Saved>('save_shot', { shot }),
+      toError(StorageError),
+    ),
   )
 
 export const removeShots = (ids: readonly string[]) =>
-  ReplyCodec.encode(store.remove(ids).andThen(ShotRevision.announced))
+  ReplyCodec.encode(
+    ResultAsync.fromPromise(
+      invoke<string[]>('remove_shots', { ids }),
+      toError(StorageError),
+    ),
+  )
 
 export const shotImageUrl = (id: string) =>
-  ReplyCodec.encode(store.imageUrl(id))
+  ReplyCodec.encode(
+    ResultAsync.fromPromise(
+      invoke<string>('shot_image_url', { id }),
+      toError(StorageError),
+    ),
+  )
 
 // ShotActions sends only downloads with a folder or Save As here, and leaves the rest to a link, which the webview saves in the downloads folder.
 export const downloadFile = (file: FileDownload) =>

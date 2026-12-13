@@ -60,6 +60,23 @@ fn target(app: &AppHandle, filename: &str, save_as: bool) -> anyhow::Result<Opti
     }
 }
 
+// The library's full images come from the shot store, read from disk without a round trip through base64.
+fn bytes_of(app: &AppHandle, url: &str) -> anyhow::Result<Vec<u8>> {
+    match crate::store::parse_protocol_url(url) {
+        Some((kind, id)) => app
+            .state::<crate::store::ShotStore>()
+            .read_asset(kind, id)
+            .map(|(bytes, _)| bytes)
+            .with_context(|| format!("no screenshot at {url}")),
+        None => {
+            let (_, data) = url
+                .split_once(',')
+                .context("the download is neither a screenshot nor a data URL")?;
+            Ok(STANDARD.decode(data)?)
+        }
+    }
+}
+
 // The options page's folder is relative to the downloads folder, as in the browser. A dismissed Save As saves nothing and is no failure.
 #[tauri::command]
 pub async fn download(
@@ -69,10 +86,7 @@ pub async fn download(
     save_as: bool,
 ) -> Result<u32, String> {
     let saved = || -> anyhow::Result<()> {
-        let (_, data) = url
-            .split_once(',')
-            .context("the download is not a data URL")?;
-        let bytes = STANDARD.decode(data)?;
+        let bytes = bytes_of(&app, &url)?;
         if let Some(path) = target(&app, &filename, save_as)? {
             std::fs::write(path, bytes)?;
         }

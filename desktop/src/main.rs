@@ -1,34 +1,42 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod clipboard;
+mod config;
 mod download;
+mod i18n;
 mod permissions;
 mod picker;
 mod platform;
 mod popup;
 mod shortcut;
 mod stage;
+mod store;
+mod tray;
 mod tree;
+mod window;
 
+use config::Config;
 use picker::Picker;
 use stage::{MAIN, Stage};
-use tauri::webview::{DownloadEvent, NewWindowResponse};
-use tauri::{AppHandle, Manager, RunEvent, WebviewWindowBuilder, WindowEvent};
+use store::ShotStore;
+use tauri::{Manager, RunEvent, WindowEvent};
+use tauri_plugin_autostart::MacosLauncher;
 use tauri_plugin_global_shortcut::ShortcutState;
-use tauri_plugin_opener::OpenerExt;
 
-#[tauri::command]
-fn quit(app: AppHandle) {
-    app.exit(0);
-}
-
-#[tauri::command]
-fn tray_supported() -> bool {
-    platform::tray_supported()
-}
+const BACKGROUND_ARG: &str = "--background";
 
 fn main() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                window::open_main(&app, None, None).ok();
+            });
+        }))
+        .plugin(tauri_plugin_autostart::init(
+            MacosLauncher::LaunchAgent,
+            Some(vec![BACKGROUND_ARG]),
+        ))
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
@@ -53,48 +61,37 @@ fn main() {
                 })
                 .build(),
         )
+        .register_asynchronous_uri_scheme_protocol(store::SCHEME, |ctx, request, responder| {
+            let app = ctx.app_handle().clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                responder.respond(app.state::<ShotStore>().protocol_response(&request));
+            });
+        })
         .manage(Picker::spawn())
         .manage(Stage::default())
         .manage(shortcut::Hotkey::default())
+        .manage(window::MainState::default())
         .setup(|app| {
-            let config = app
-                .config()
-                .app
-                .windows
-                .iter()
-                .find(|window| window.label == MAIN)
-                .ok_or("the config declares the main window")?
-                .clone();
-            let handle = app.handle().clone();
-            // Without a handler the webview drops downloads.
-            // Links that open a new window, like the options page's footer, go to the default browser instead.
-            WebviewWindowBuilder::from_config(app, &config)?
-                .on_download(|webview, event| {
-                    if let DownloadEvent::Requested { destination, .. } = event {
-                        download::place(webview.app_handle(), destination);
-                    }
-                    true
-                })
-                .on_new_window(move |url, _| {
-                    if let "http" | "https" = url.scheme() {
-                        handle.opener().open_url(url.as_str(), None::<&str>).ok();
-                    }
-                    NewWindowResponse::Deny
-                })
-                .build()?;
-            // Another app may hold the shortcut, which leaves the Capture button and the tray.
-            let (mode, accelerator) = shortcut::DEFAULT;
+            let config = Config::for_app(app.handle())?;
+            let shortcuts = config.shortcuts();
+            app.manage(config);
+            app.manage(ShotStore::for_app(app.handle())?);
             app.state::<shortcut::Hotkey>()
-                .set(app.handle(), mode, accelerator)
-                .ok();
+                .restore(app.handle(), &shortcuts);
+            tray::setup(app.handle())?;
             platform::watch_layout(app.handle());
+            let background =
+                std::env::args().any(|arg| arg == BACKGROUND_ARG) && platform::tray_supported();
+            if background {
+                window::sync_activation_policy(app.handle());
+            } else {
+                window::open_main(app.handle(), None, None)?;
+            }
             Ok(())
         })
         .on_window_event(|window, event| match (window.label(), event) {
-            // Without a tray nothing could bring the library back, so closing it quits.
-            (MAIN, WindowEvent::CloseRequested { api, .. }) if platform::tray_supported() => {
-                api.prevent_close();
-                window.hide().ok();
+            (MAIN, WindowEvent::Destroyed) => {
+                window::main_destroyed(window.app_handle());
             }
             (label, WindowEvent::Destroyed) => window.state::<Stage>().closed(label),
             _ => {}
@@ -109,27 +106,44 @@ fn main() {
             stage::cancel,
             clipboard::copy,
             clipboard::copy_text,
+            config::storage_get,
+            config::storage_set,
+            config::get_show_in_dock,
+            config::set_show_in_dock,
             download::download,
             permissions::permissions,
             permissions::grant,
+            shortcut::get_shortcuts,
             shortcut::set_shortcut,
             shortcut::resolve_shortcut,
             shortcut::pause_shortcut,
-            quit,
-            tray_supported
+            store::list_shots,
+            store::get_shot,
+            store::save_shot,
+            store::remove_shots,
+            store::shot_image_url,
+            window::take_pending,
+            window::open_shot,
+            window::open_options,
+            window::autostart_enabled,
+            window::set_autostart,
+            window::is_macos
         ])
         .build(tauri::generate_context!())
         .expect("the app builds")
         .run(|app, event| match event {
+            // Keep running in the tray after closing the library window; explicit quit passes Some(code).
+            RunEvent::ExitRequested { api, code, .. }
+                if code.is_none() && platform::tray_supported() =>
+            {
+                api.prevent_exit();
+            }
             RunEvent::Exit => {
                 tauri::async_runtime::block_on(app.state::<Picker>().finish(None));
             }
             #[cfg(target_os = "macos")]
             RunEvent::Reopen { .. } => {
-                if let Some(main) = app.get_webview_window(MAIN) {
-                    main.show().ok();
-                    main.set_focus().ok();
-                }
+                window::open_main(app, None, None).ok();
             }
             _ => {}
         });

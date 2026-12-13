@@ -1,5 +1,5 @@
 import { okAsync, type ResultAsync } from 'neverthrow'
-import { match } from 'ts-pattern'
+import { match, P } from 'ts-pattern'
 import { Clipboard } from './clipboard'
 import { Download, fileName, pathOf } from './download'
 import { DownloadError } from './errors'
@@ -19,7 +19,7 @@ export class ShotActions {
 
   copy(shot: Shot): ResultAsync<void, Error> {
     return Clipboard.writePng(
-      this.library.imageUrl(shot).map((url) => Img.dataUrlToBlob(url)),
+      this.library.imageUrl(shot).andThen((url) => Img.urlToBlob(url)),
     )
   }
 
@@ -28,10 +28,22 @@ export class ShotActions {
     shot: Shot,
     { format, quality, saveAs, folder }: Settings,
   ): ResultAsync<void, Error> {
-    const viaAnchor = (url: string) => {
-      Download.shot(shot, url, format, this.root)
-      return okAsync(undefined)
-    }
+    const viaAnchor = (url: string): ResultAsync<void, Error> =>
+      match(url)
+        .with(P.union(P.string.startsWith('data:'), P.string.startsWith('blob:')), () => {
+          Download.shot(shot, url, format, this.root)
+          return okAsync(undefined)
+        })
+        // Cross-origin custom schemes ignore <a download>, so turn them into a same-origin blob URL first.
+        .otherwise((target) =>
+          Img.urlToBlob(target).map((blob) => {
+            const objectUrl = URL.createObjectURL(blob)
+            Download.shot(shot, objectUrl, format, this.root)
+            setTimeout(() => {
+              URL.revokeObjectURL(objectUrl)
+            }, 60_000)
+          }),
+        )
     return this.library
       .imageUrl(shot)
       .andThen((imageUrl) => Img.encode(imageUrl, format, quality))

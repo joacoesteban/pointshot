@@ -28,16 +28,23 @@
   import Toaster from './toaster.svelte'
 
   type Props = {
-    // The desktop app's own header actions, notices and shortcut editor; the extension has none.
+    // The desktop app's own header actions, notices, settings and shortcut editor; the extension has none.
     toolbar?: Snippet
     notice?: Snippet
+    desktop?: Snippet
     onchangeshortcuts?: () => Promise<unknown>
     opening?: Opening | null
     onopened?: () => void
   }
 
-  const { toolbar, notice, onchangeshortcuts, opening, onopened }: Props =
-    $props()
+  const {
+    toolbar,
+    notice,
+    desktop,
+    onchangeshortcuts,
+    opening,
+    onopened,
+  }: Props = $props()
 
   let settings = $state<Settings>(DEFAULT_SETTINGS)
   let commands = $state<readonly Command[]>([])
@@ -152,6 +159,7 @@
         <SettingsView
           {settings}
           {commands}
+          {desktop}
           onchangeshortcuts={match(onchangeshortcuts)
             .with(P.nonNullable, (change) => () => {
               void change().then(loadCommands)

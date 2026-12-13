@@ -99,5 +99,20 @@
   },
   "copiedEdit": {
     "message": "Copied. Click to edit"
+  },
+  "sectionDesktop": {
+    "message": "App"
+  },
+  "launchAtLogin": {
+    "message": "Launch at login"
+  },
+  "launchAtLoginHelp": {
+    "message": "Start Pointshot in the background when you sign in."
+  },
+  "showInDock": {
+    "message": "Show in Dock"
+  },
+  "showInDockHelp": {
+    "message": "Keep Pointshot in the Dock even when the library window is closed."
   }
 }
