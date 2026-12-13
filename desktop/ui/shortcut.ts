@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core'
-import { Result, ResultAsync } from 'neverthrow'
+import { ResultAsync } from 'neverthrow'
 import { match, P } from 'ts-pattern'
 import { z } from 'zod'
 import type { MessageKey } from '~/lib/i18n'
@@ -24,8 +24,6 @@ export const COMMANDS: readonly {
   { command: 'toggle-popup', action: 'popup', description: 'commandToggle' },
 ]
 
-const KEY = 'shortcuts'
-
 // In the format the app registers: modifiers, then the key's KeyboardEvent.code. Empty is unset; only picking has one by default, since the extension's Alt+S would take Option+S, which types ß on a Mac, from every app.
 const Shortcuts = z.object({
   element: z.string().catch('Alt+Shift+KeyS'),
@@ -35,9 +33,9 @@ const Shortcuts = z.object({
   popup: z.string().catch(''),
 })
 
-type Shortcuts = z.infer<typeof Shortcuts>
+export type Shortcuts = z.infer<typeof Shortcuts>
 
-const parse = Result.fromThrowable((raw: string): unknown => JSON.parse(raw))
+export const DEFAULT_SHORTCUTS: Shortcuts = Shortcuts.parse({})
 
 type Modifier = 'Control' | 'Alt' | 'Shift' | 'Super'
 
@@ -62,10 +60,11 @@ const keyLabel = (code: string) =>
   code.replace(/^(Key|Digit|Numpad)/, '').replace(/^Arrow/, '')
 
 export class Shortcut {
-  static all(): Shortcuts {
-    return Shortcuts.parse(
-      parse(localStorage.getItem(KEY) ?? '{}').unwrapOr({}),
-    )
+  static all(): ResultAsync<Shortcuts, string> {
+    return ResultAsync.fromPromise(
+      invoke<unknown>('get_shortcuts'),
+      String,
+    ).map((raw) => Shortcuts.parse(raw))
   }
 
   static label(accelerator: string): string {
@@ -106,31 +105,21 @@ export class Shortcut {
   static record(
     action: Action,
     accelerator: string,
-  ): ResultAsync<void, string> {
+  ): ResultAsync<Shortcuts, string> {
     return ResultAsync.fromPromise(
       invoke<string>('resolve_shortcut', { accelerator }),
       String,
     ).andThen((resolved) => Shortcut.save(action, resolved))
   }
 
-  static save(action: Action, accelerator: string): ResultAsync<void, string> {
+  static save(
+    action: Action,
+    accelerator: string,
+  ): ResultAsync<Shortcuts, string> {
     return ResultAsync.fromPromise(
-      invoke('set_shortcut', { action, accelerator }),
+      invoke<unknown>('set_shortcut', { action, accelerator }),
       String,
-    ).map(() => {
-      localStorage.setItem(
-        KEY,
-        JSON.stringify({ ...Shortcut.all(), [action]: accelerator }),
-      )
-    })
-  }
-
-  // The app registers the extension's pick shortcut at launch, and the window puts back the ones recorded since.
-  static restore(): ResultAsync<void, string> {
-    const shortcuts = Shortcut.all()
-    return ResultAsync.combine(
-      COMMANDS.map(({ action }) => Shortcut.save(action, shortcuts[action])),
-    ).map(() => undefined)
+    ).map((raw) => Shortcuts.parse(raw))
   }
 
   static pause(paused: boolean): ResultAsync<void, string> {

@@ -1,6 +1,5 @@
 <script lang="ts">
   import { invoke } from '@tauri-apps/api/core'
-  import { emitTo } from '@tauri-apps/api/event'
   import { getCurrentWindow, LogicalSize } from '@tauri-apps/api/window'
   import { concatMap, filter, first, fromEvent, Observable, share } from 'rxjs'
   import Filters from '~/components/filters.svelte'
@@ -112,8 +111,8 @@
     onpick={() => {
       void invoke('capture', { mode: 'element' })
     }}
-    onopen={(shot: Shot) => {
-      void emitTo('main', 'open', shot)
+    onopen={({ id }: Shot) => {
+      void invoke('open_shot', { id, view: 'preview' })
     }}
     oncopy={(shot: Shot) => {
       viewer.copy(shot)
@@ -126,7 +125,7 @@
       library.undo()
     }}
     onoptions={(view: OptionsView) => {
-      void emitTo('main', 'options', view)
+      void invoke('open_options', { view })
     }} />
   <Toaster />
   <Filters />

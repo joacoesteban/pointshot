@@ -5,7 +5,7 @@
     "main",
     "overlay-*",
     "popup",
-    "toast"
+    "toast-*"
   ],
   "permissions": [
     "core:default",

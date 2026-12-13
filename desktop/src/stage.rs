@@ -1,15 +1,17 @@
+use crate::config::Config;
+use crate::i18n;
 use crate::picker::{Aimed, Picker, Source, Target};
 use crate::platform;
 use crate::popup::POPUP;
+use crate::store::{NewShotMeta, ShotStore};
 use crate::tree::{Frame, Point, Step};
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
+use crate::window::{self, Pending};
 use image::RgbaImage;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::{Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::image::Image;
 use tauri::{
     AppHandle, Emitter, Manager, Monitor, PhysicalPosition, PhysicalSize, State, WebviewUrl,
@@ -21,7 +23,7 @@ use tokio::sync::oneshot;
 // Long enough for the window server to take the overlays off screen before the capture.
 const OFFSTAGE: Duration = Duration::from_millis(200);
 pub const MAIN: &str = "main";
-const TOAST: &str = "toast";
+const TOAST_PREFIX: &str = "toast-";
 // Room for the extension's toast at the bottom of a display, in points, and how long it stays: the toast's own two seconds and its exit.
 const TOAST_SIZE: (f64, f64) = (480., 96.);
 const TOAST_FOR: Duration = Duration::from_millis(2600);
@@ -96,17 +98,8 @@ impl Screen {
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
-pub struct Captured {
-    image: String,
-    width: u32,
-    height: u32,
-    #[serde(flatten)]
-    source: Source,
-}
-
 // The options page's resolution: the display's pixels, or one image pixel per point, as the extension's one per CSS pixel.
-#[derive(Clone, Copy, Debug, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Density {
     Device,
@@ -117,7 +110,6 @@ pub enum Density {
 struct Picked {
     frame: Frame,
     scale: f64,
-    density: Density,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -251,7 +243,7 @@ impl Stage {
         app: &AppHandle,
         picker: &Picker,
         mode: &str,
-    ) -> anyhow::Result<Option<Captured>> {
+    ) -> anyhow::Result<Option<String>> {
         picker.connect().await?;
         let (ending, ended) = oneshot::channel();
         *locked(&self.ending) = Some(ending);
@@ -262,14 +254,10 @@ impl Stage {
             .finish(picked.map(|Picked { frame, .. }| frame))
             .await;
         match picked {
-            Some(Picked {
-                frame,
-                scale,
-                density,
-            }) => {
+            Some(Picked { frame, scale }) => {
                 tokio::time::sleep(OFFSTAGE).await;
                 let image = picker.capture(frame).await?;
-                Ok(Some(keep(app, image, scale, density, source)?))
+                Ok(Some(keep(app, image, scale, source)?))
             }
             None => Ok(None),
         }
@@ -290,18 +278,38 @@ fn home(app: &AppHandle) -> Option<Screen> {
     monitor(app).as_ref().map(Screen::of)
 }
 
+fn encode_component(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                encoded.push(char::from(byte));
+            }
+            _ => {
+                encoded.push('%');
+                let hex = b"0123456789ABCDEF";
+                encoded.push(char::from(hex[usize::from(byte >> 4)]));
+                encoded.push(char::from(hex[usize::from(byte & 0x0f)]));
+            }
+        }
+    }
+    encoded
+}
+
+fn now_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0)
+}
+
 // The library sizes a capture in points, the desktop's CSS pixels.
-fn keep(
-    app: &AppHandle,
-    image: RgbaImage,
-    scale: f64,
-    density: Density,
-    source: Source,
-) -> anyhow::Result<Captured> {
+fn keep(app: &AppHandle, image: RgbaImage, scale: f64, source: Source) -> anyhow::Result<String> {
+    let config = app.state::<Config>();
     let points = |pixels: u32| (f64::from(pixels) / scale).round().max(1.) as u32;
     let (width, height) = image.dimensions();
     let (width, height) = (points(width), points(height));
-    let image = match density {
+    let image = match config.density() {
         Density::Device => image,
         Density::Css => {
             image::imageops::resize(&image, width, height, image::imageops::FilterType::Lanczos3)
@@ -311,22 +319,36 @@ fn keep(
         .write_image(&Image::new(image.as_raw(), image.width(), image.height()))?;
     let mut png = Vec::new();
     image.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)?;
-    Ok(Captured {
-        image: format!("data:image/png;base64,{}", STANDARD.encode(png)),
-        width,
-        height,
-        source,
-    })
+    let app_name = match source.app.as_str() {
+        "" => i18n::message("screen"),
+        name => name.to_string(),
+    };
+    let saved = app.state::<ShotStore>().save_rgba(
+        &image,
+        &png,
+        NewShotMeta {
+            created_at: now_millis(),
+            url: format!("app:{}", encode_component(&app_name)),
+            title: source.title,
+            width,
+            height,
+        },
+        config.shot_limit(),
+    )?;
+    config.bump_shots_revision(app);
+    Ok(saved.shot.id)
 }
 
-// A capture made while the library stays hidden would end in silence, so the extension's toast shows on the display under the pointer.
+// A capture made while the library stays closed or hidden would end in silence, so the extension's toast shows on the display under the pointer.
 // It takes no focus, so the app just captured keeps it, and a click on it opens the capture in the editor.
-fn toast(app: &AppHandle) -> tauri::Result<()> {
+fn toast(app: &AppHandle, shot_id: &str) -> tauri::Result<()> {
     let Some(screen) = home(app) else {
         return Ok(());
     };
-    if app.get_webview_window(TOAST).is_some() {
-        return Ok(());
+    for (label, existing) in app.webview_windows() {
+        if label.starts_with(TOAST_PREFIX) {
+            existing.destroy().ok();
+        }
     }
     let (width, height) = TOAST_SIZE;
     let size = PhysicalSize::new(
@@ -342,24 +364,28 @@ fn toast(app: &AppHandle) -> tauri::Result<()> {
         scale: screen.scale,
     };
     // GTK keeps a fixed-size window at least as large as it was built, and places it on showing, so the builder gets both.
-    let window = WebviewWindowBuilder::new(app, TOAST, WebviewUrl::App("toast.html".into()))
-        .title("Pointshot")
-        .inner_size(width, height)
-        .position(
-            f64::from(place.origin.x) / screen.scale,
-            f64::from(place.origin.y) / screen.scale,
-        )
-        .transparent(true)
-        .decorations(false)
-        .shadow(false)
-        .always_on_top(true)
-        .visible_on_all_workspaces(true)
-        .skip_taskbar(true)
-        .resizable(false)
-        .focused(false)
-        .focusable(false)
-        .visible(false)
-        .build()?;
+    let window = WebviewWindowBuilder::new(
+        app,
+        format!("{TOAST_PREFIX}{shot_id}"),
+        WebviewUrl::App(format!("toast.html?id={shot_id}").into()),
+    )
+    .title("Pointshot")
+    .inner_size(width, height)
+    .position(
+        f64::from(place.origin.x) / screen.scale,
+        f64::from(place.origin.y) / screen.scale,
+    )
+    .transparent(true)
+    .decorations(false)
+    .shadow(false)
+    .always_on_top(true)
+    .visible_on_all_workspaces(true)
+    .skip_taskbar(true)
+    .resizable(false)
+    .focused(false)
+    .focusable(false)
+    .visible(false)
+    .build()?;
     platform::place(&window, &place)?;
     window.show()?;
     tauri::async_runtime::spawn(async move {
@@ -369,7 +395,6 @@ fn toast(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
-// The library files what this sends, so the main window lives on hidden while the app runs.
 // The overlay starts pinned to the mode, as the extension's commands start its picker.
 pub async fn start(app: AppHandle, mode: String) {
     let stage = app.state::<Stage>();
@@ -377,16 +402,20 @@ pub async fn start(app: AppHandle, mode: String) {
     let Ok(_running) = stage.running.try_lock() else {
         return;
     };
-    let main = app.get_webview_window(MAIN);
     // Without them the overlay finds nothing and captures come out blank, so the library asks for them instead.
     if !platform::permissions().granted() {
-        app.emit_to(MAIN, "permissions", ()).ok();
-        main.iter().for_each(|main| {
-            main.show().ok();
-            main.set_focus().ok();
-        });
+        window::open_main(
+            &app,
+            Some("library"),
+            Some(Pending {
+                permissions: true,
+                ..Default::default()
+            }),
+        )
+        .ok();
         return;
     }
+    let main = app.get_webview_window(MAIN);
     let shown = main
         .as_ref()
         .is_some_and(|main| main.is_visible().unwrap_or(false));
@@ -407,21 +436,35 @@ pub async fn start(app: AppHandle, mode: String) {
         stage.close(&app);
         picker.finish(None).await;
     }
-    match &captured {
-        Ok(Some(captured)) => app.emit_to(MAIN, "captured", captured),
-        Ok(None) => Ok(()),
-        Err(error) => app.emit_to(MAIN, "failed", format!("{error:#}")),
-    }
-    .ok();
-    match (shown, &captured) {
-        (false, Ok(Some(_))) => {
-            toast(&app).ok();
+    match (shown, captured) {
+        (false, Ok(Some(id))) => {
+            toast(&app, &id).ok();
         }
-        (true, _) | (_, Err(_)) => main.iter().for_each(|main| {
-            main.show().ok();
-            main.set_focus().ok();
-        }),
-        _ => {}
+        (true, Ok(Some(id))) => {
+            main.iter().for_each(|main| {
+                main.show().ok();
+                main.set_focus().ok();
+            });
+            app.emit_to(MAIN, "captured", id).ok();
+        }
+        (true, Ok(None)) => {
+            main.iter().for_each(|main| {
+                main.show().ok();
+                main.set_focus().ok();
+            });
+        }
+        (_, Err(error)) => {
+            window::open_main(
+                &app,
+                Some("library"),
+                Some(Pending {
+                    failed: Some(format!("{error:#}")),
+                    ..Default::default()
+                }),
+            )
+            .ok();
+        }
+        (false, Ok(None)) => {}
     }
 }
 
@@ -464,17 +507,11 @@ pub async fn walk(
 }
 
 #[tauri::command]
-pub fn pick(
-    window: WebviewWindow,
-    stage: State<'_, Stage>,
-    frame: Frame,
-    density: Density,
-) -> Result<(), String> {
+pub fn pick(window: WebviewWindow, stage: State<'_, Stage>, frame: Frame) -> Result<(), String> {
     let screen = stage.screen(window.label())?;
     stage.end(Some(Picked {
         frame: screen.reframe(frame, |point| screen.native(point)),
         scale: screen.scale,
-        density,
     }));
     Ok(())
 }
@@ -488,4 +525,16 @@ pub fn focus(window: WebviewWindow, stage: State<'_, Stage>) -> Result<(), Strin
 #[tauri::command]
 pub fn cancel(stage: State<'_, Stage>) {
     stage.end(None);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::encode_component;
+
+    #[test]
+    fn percent_encodes_app_names_like_encode_uri_component() {
+        assert_eq!(encode_component("Finder"), "Finder");
+        assert_eq!(encode_component("Google Chrome"), "Google%20Chrome");
+        assert_eq!(encode_component("App/1:2?3"), "App%2F1%3A2%3F3");
+    }
 }

@@ -99,5 +99,20 @@
   },
   "copiedEdit": {
     "message": "Copiado. Clickea para editarlo"
+  },
+  "sectionDesktop": {
+    "message": "Aplicación"
+  },
+  "launchAtLogin": {
+    "message": "Abrir al iniciar sesión"
+  },
+  "launchAtLoginHelp": {
+    "message": "Inicia Pointshot en segundo plano cuando inicies sesión."
+  },
+  "showInDock": {
+    "message": "Mostrar en el Dock"
+  },
+  "showInDockHelp": {
+    "message": "Mantiene Pointshot en el Dock incluso cuando la biblioteca está cerrada."
   }
 }

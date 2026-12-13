@@ -7,20 +7,29 @@
   import SymbolButton from '~/components/symbol-button.svelte'
   import { t } from '~/lib/i18n'
   import { say } from './browser'
-  import { COMMANDS, Shortcut, type Action } from './shortcut'
-  import { tray } from './tray'
+  import {
+    COMMANDS,
+    DEFAULT_SHORTCUTS,
+    Shortcut,
+    type Action,
+    type Shortcuts,
+  } from './shortcut'
 
   type Props = { onclose: () => void }
 
   const { onclose }: Props = $props()
 
-  let shortcuts = $state(Shortcut.all())
+  let shortcuts = $state<Shortcuts>(DEFAULT_SHORTCUTS)
   let recording = $state<Action | null>(null)
 
-  const commit = (saving: ResultAsync<void, string>) => {
-    void saving.andThen(tray).match(
-      () => {
-        shortcuts = Shortcut.all()
+  void Shortcut.all().map((loaded) => {
+    shortcuts = loaded
+  })
+
+  const commit = (saving: ResultAsync<Shortcuts, string>) => {
+    void saving.match(
+      (next) => {
+        shortcuts = next
         recording = null
       },
       () => toast.error(say('shortcutNotSet')),
