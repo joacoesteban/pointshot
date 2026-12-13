@@ -58,10 +58,9 @@ const ILLEGAL_ARGUMENT: i32 = -25201;
 const CANNOT_COMPLETE: i32 = -25204;
 const ATTRIBUTE_UNSUPPORTED: i32 = -25205;
 const NOT_IMPLEMENTED: i32 = -25208;
+const NO_VALUE: i32 = -25212;
 // Short enough that an app that stops answering, or a remote one, stalls the aim only briefly.
 const AX_TIMEOUT_SECS: f32 = 0.15;
-// Electron enables its tree on its main thread, which can exceed 150ms when busy.
-const EXPOSE_TIMEOUT_SECS: f32 = 1.0;
 const MAX_CLIP_DEPTH: usize = 64;
 // How far into a window the probe for an Electron app with no tree yet looks.
 const PROBE_NODES: usize = 24;
@@ -289,13 +288,16 @@ fn is_surface(role: &str) -> bool {
     )
 }
 
-// Sets the messaging timeout for calls on the element; on the system-wide element, for every call.
-fn set_timeout_secs(element: &Element, seconds: f32) {
-    unsafe { AXUIElementSetMessagingTimeout(element.as_concrete_TypeRef(), seconds) };
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Probe {
+    Populated,
+    Unpopulated,
+    Unresponsive,
 }
 
+// Sets the messaging timeout for calls on the element; on the system-wide element, for every call.
 fn set_timeout(element: &Element) {
-    set_timeout_secs(element, AX_TIMEOUT_SECS);
+    unsafe { AXUIElementSetMessagingTimeout(element.as_concrete_TypeRef(), AX_TIMEOUT_SECS) };
 }
 
 fn decode<T>(value: &CFType, kind: u32) -> Option<T> {
@@ -417,6 +419,22 @@ impl Accessibility {
             })
     }
 
+    fn at_owner(&self, point: Point) -> Option<Element> {
+        let pid = self.owner_at(point)?;
+        let application = application(pid);
+        match hit(&application, point) {
+            Ok(node) => {
+                self.expose(&application, pid, Some(&node));
+                Some(node)
+            }
+            Err(CANNOT_COMPLETE) => None,
+            Err(_) => {
+                self.expose(&application, pid, None);
+                None
+            }
+        }
+    }
+
     // The window server's ID of the node's window, which ScreenCaptureKit captures on its own, shadow and all.
     pub fn window_id(&self, node: &Element) -> Option<u32> {
         let window = self
@@ -444,64 +462,93 @@ impl Accessibility {
     }
 
     // Electron builds its accessibility tree only for a client that sets this on the application, about a second after it does.
-    // An app whose tree is already there is left alone, so its flag is never turned off after the pick.
+    // An app whose tree is already there, or that timed out during probing, is left alone so its flag is never clobbered.
     fn expose(&self, application: &Element, pid: i32, hit_node: Option<&Element>) {
         let first = self.checked.borrow_mut().insert(pid);
-        if !first || self.is_populated(application, hit_node) {
+        if !first || self.probe(application, hit_node) != Probe::Unpopulated {
             return;
         }
-        set_timeout_secs(application, EXPOSE_TIMEOUT_SECS);
-        let status = manual(application, CFBoolean::true_value());
-        set_timeout(application);
-        if matches!(status, SUCCESS | CANNOT_COMPLETE) {
+        if manual(application, CFBoolean::true_value()) == SUCCESS {
             self.exposed.borrow_mut().insert(pid);
             self.just_exposed.set(true);
         }
     }
 
     // Before Electron builds its tree, a hit lands on its window or a bare group in it, and the window holds no more than a few empty levels.
-    fn is_populated(&self, application: &Element, hit_node: Option<&Element>) -> bool {
-        if self
-            .attribute(application, "AXManualAccessibility")
+    fn probe(&self, application: &Element, hit_node: Option<&Element>) -> Probe {
+        let top = |role: &str| matches!(role, "AXWindow" | "AXApplication");
+        if let Some(node) = hit_node {
+            let Ok([role, parent]) = self.read_checked(node, ["AXRole", "AXParent"]) else {
+                return Probe::Unresponsive;
+            };
+            let role = text_of(role);
+            if role == "AXWebArea" {
+                return Probe::Populated;
+            }
+            if !top(&role)
+                && let Some(parent) = element_of(parent)
+            {
+                match self.attribute_raw(&parent, "AXRole") {
+                    Err(CANNOT_COMPLETE) => return Probe::Unresponsive,
+                    Ok(role) => {
+                        if !top(&text_of(Some(role))) {
+                            return Probe::Populated;
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+        let Ok([manual_flag, focused, main, windows]) = self.read_checked(
+            application,
+            [
+                "AXManualAccessibility",
+                "AXFocusedWindow",
+                "AXMainWindow",
+                "AXWindows",
+            ],
+        ) else {
+            return Probe::Unresponsive;
+        };
+        if manual_flag
             .and_then(|value| value.downcast::<CFBoolean>())
             .is_some_and(bool::from)
         {
-            return true;
+            return Probe::Populated;
         }
-        let top = |role: &str| matches!(role, "AXWindow" | "AXApplication");
-        if let Some(node) = hit_node {
-            let [role, parent] = self.read(node, ["AXRole", "AXParent"]);
-            let role = text_of(role);
-            if role == "AXWebArea"
-                || (!top(&role)
-                    && element_of(parent).is_some_and(|parent| !top(&self.text(&parent, "AXRole"))))
-            {
-                return true;
-            }
-        }
-        let [focused, main, windows] = self.read(
-            application,
-            ["AXFocusedWindow", "AXMainWindow", "AXWindows"],
-        );
         let Some(window) = element_of(focused)
             .or_else(|| element_of(main))
             .or_else(|| elements_of(windows).into_iter().next())
         else {
-            return false;
+            return Probe::Unpopulated;
         };
         let mut queue = VecDeque::from([(window, 0)]);
         let mut visited = 0;
         while let Some((node, depth)) = queue.pop_front() {
             if visited == PROBE_NODES {
-                return true;
+                return Probe::Populated;
             }
             visited += 1;
-            let children = self.children(&node);
-            if !children.is_empty()
-                && (depth + 1 >= PROBE_DEPTH
-                    || (depth > 0 && self.text(&node, "AXRole") == "AXWebArea"))
-            {
-                return true;
+            let children = match self.children_raw(&node) {
+                Ok(children) => children,
+                Err(CANNOT_COMPLETE) => return Probe::Unresponsive,
+                Err(_) => Vec::new(),
+            };
+            if !children.is_empty() {
+                if depth + 1 >= PROBE_DEPTH {
+                    return Probe::Populated;
+                }
+                if depth > 0 {
+                    match self.attribute_raw(&node, "AXRole") {
+                        Err(CANNOT_COMPLETE) => return Probe::Unresponsive,
+                        Ok(role) => {
+                            if text_of(Some(role)) == "AXWebArea" {
+                                return Probe::Populated;
+                            }
+                        }
+                        Err(_) => {}
+                    }
+                }
             }
             queue.extend(
                 children
@@ -510,7 +557,7 @@ impl Accessibility {
                     .map(|child| (child, depth + 1)),
             );
         }
-        false
+        Probe::Unpopulated
     }
 
     // Exposes the frontmost app before the overlays open, so its tree is building while they do.
@@ -582,7 +629,7 @@ impl Accessibility {
         clip
     }
 
-    fn attribute(&self, node: &Element, name: &'static str) -> Option<CFType> {
+    fn attribute_raw(&self, node: &Element, name: &'static str) -> Result<CFType, i32> {
         let mut value: CFTypeRef = std::ptr::null();
         let name = CFString::from_static_string(name);
         match unsafe {
@@ -592,8 +639,33 @@ impl Accessibility {
                 &mut value,
             )
         } {
-            SUCCESS if !value.is_null() => Some(unsafe { CFType::wrap_under_create_rule(value) }),
-            _ => None,
+            SUCCESS if !value.is_null() => Ok(unsafe { CFType::wrap_under_create_rule(value) }),
+            SUCCESS => Err(NO_VALUE),
+            error => Err(error),
+        }
+    }
+
+    fn attribute(&self, node: &Element, name: &'static str) -> Option<CFType> {
+        self.attribute_raw(node, name).ok()
+    }
+
+    // Queries AXVisibleChildren first so huge tables and web areas never materialize off-screen AXChildren;
+    // falls back to AXChildren only when AXVisibleChildren is empty or unsupported, never after a timeout.
+    fn children_raw(&self, node: &Element) -> Result<Vec<Element>, i32> {
+        match self.attribute_raw(node, "AXVisibleChildren") {
+            Ok(value) => {
+                let visible = elements_of(Some(value));
+                if !visible.is_empty() {
+                    return Ok(visible);
+                }
+            }
+            Err(ATTRIBUTE_UNSUPPORTED | NOT_IMPLEMENTED | NO_VALUE) => {}
+            Err(error) => return Err(error),
+        }
+        match self.attribute_raw(node, "AXChildren") {
+            Ok(value) => Ok(elements_of(Some(value))),
+            Err(ATTRIBUTE_UNSUPPORTED | NOT_IMPLEMENTED | NO_VALUE) => Ok(Vec::new()),
+            Err(error) => Err(error),
         }
     }
 
@@ -633,19 +705,38 @@ impl Accessibility {
     }
 
     // Falls back to single reads only when batching is unsupported, so a timeout never multiplies by N+1.
+    fn read_checked<const N: usize>(
+        &self,
+        node: &Element,
+        names: [&'static str; N],
+    ) -> Result<[Option<CFType>; N], i32> {
+        match self.attributes(node, &names) {
+            Ok(values) => match <[Option<CFType>; N]>::try_from(values) {
+                Ok(values) => Ok(values),
+                Err(_) => Ok(names.map(|name| self.attribute(node, name))),
+            },
+            Err(NOT_IMPLEMENTED | ILLEGAL_ARGUMENT | ATTRIBUTE_UNSUPPORTED) => {
+                let mut out = [const { None }; N];
+                for (slot, name) in out.iter_mut().zip(names) {
+                    match self.attribute_raw(node, name) {
+                        Ok(value) => *slot = Some(value),
+                        Err(CANNOT_COMPLETE) => return Err(CANNOT_COMPLETE),
+                        Err(_) => {}
+                    }
+                }
+                Ok(out)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     fn read<const N: usize>(
         &self,
         node: &Element,
         names: [&'static str; N],
     ) -> [Option<CFType>; N] {
-        match self.attributes(node, &names) {
-            Ok(values) => <[Option<CFType>; N]>::try_from(values)
-                .unwrap_or_else(|_| names.map(|name| self.attribute(node, name))),
-            Err(NOT_IMPLEMENTED | ILLEGAL_ARGUMENT | ATTRIBUTE_UNSUPPORTED) => {
-                names.map(|name| self.attribute(node, name))
-            }
-            Err(_) => [const { None }; N],
-        }
+        self.read_checked(node, names)
+            .unwrap_or([const { None }; N])
     }
 
     fn text(&self, node: &Element, name: &'static str) -> String {
@@ -751,7 +842,7 @@ fn pid_of(node: &Element) -> Option<i32> {
     }
 }
 
-fn hit(scope: &Element, Point { x, y }: Point) -> Option<Element> {
+fn hit(scope: &Element, Point { x, y }: Point) -> Result<Element, i32> {
     let mut element: ElementRef = std::ptr::null();
     match unsafe {
         AXUIElementCopyElementAtPosition(
@@ -761,8 +852,9 @@ fn hit(scope: &Element, Point { x, y }: Point) -> Option<Element> {
             &mut element,
         )
     } {
-        SUCCESS if !element.is_null() => Some(unsafe { Element::wrap_under_create_rule(element) }),
-        _ => None,
+        SUCCESS if !element.is_null() => Ok(unsafe { Element::wrap_under_create_rule(element) }),
+        SUCCESS => Err(NO_VALUE),
+        error => Err(error),
     }
 }
 
@@ -1252,18 +1344,16 @@ impl Tree for Accessibility {
     // The system-wide hit test asks the window server, which skips click-through windows that the window list reports on top, such as a notch utility's transparent strip across the top of the display.
     // The overlays are click-through too, so the window list is only the fallback for a hit that lands on Pointshot.
     fn at(&self, point: Point) -> Option<Element> {
-        match hit(&self.system, point).and_then(|node| pid_of(&node).map(|pid| (node, pid))) {
-            Some((node, pid)) if pid != self.pid => {
-                self.expose(&application(pid), pid, Some(&node));
-                Some(node)
-            }
-            _ => {
-                let pid = self.owner_at(point)?;
-                let application = application(pid);
-                let found = hit(&application, point);
-                self.expose(&application, pid, found.as_ref());
-                found
-            }
+        match hit(&self.system, point) {
+            Ok(node) => match pid_of(&node) {
+                Some(pid) if pid != self.pid => {
+                    self.expose(&application(pid), pid, Some(&node));
+                    Some(node)
+                }
+                _ => self.at_owner(point),
+            },
+            Err(CANNOT_COMPLETE) => None,
+            Err(_) => self.at_owner(point),
         }
     }
 
@@ -1277,10 +1367,7 @@ impl Tree for Accessibility {
 
     // Lists and tables report only their rows on screen there, which spares reading thousands of rows.
     fn children(&self, node: &Element) -> Vec<Element> {
-        match elements_of(self.attribute(node, "AXVisibleChildren")) {
-            visible if !visible.is_empty() => visible,
-            _ => elements_of(self.attribute(node, "AXChildren")),
-        }
+        self.children_raw(node).unwrap_or_default()
     }
 
     // The part of the node on screen, cut by its own visible frame and the scroll areas and window it sits in.
