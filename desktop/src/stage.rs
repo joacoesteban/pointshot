@@ -9,9 +9,10 @@ use crate::store::{NewShotMeta, ShotStore};
 use crate::tree::{Frame, Point, Step};
 use crate::window::{self, Pending};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{
     AppHandle, Emitter, Manager, Monitor, PhysicalPosition, PhysicalSize, State, WebviewUrl,
     WebviewWindow, WebviewWindowBuilder,
@@ -20,6 +21,8 @@ use tokio::sync::oneshot;
 
 pub const MAIN: &str = "main";
 const OVERLAY_PREFIX: &str = "overlay-";
+// How long the overlays get to paint the new session before they show; a warm one takes a few milliseconds, a booting one is not waited for.
+const READY_WAIT: Duration = Duration::from_millis(60);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Screen {
@@ -70,7 +73,7 @@ impl Screen {
         .then_some(client)
     }
 
-    fn native_frame(&self) -> Frame {
+    pub(crate) fn native_frame(&self) -> Frame {
         let tauri::LogicalSize { width, height } = self.size.to_logical::<f64>(self.scale);
         self.reframe(
             Frame {
@@ -132,6 +135,7 @@ pub enum Walk {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionPayload {
+    pub id: u64,
     pub mode: String,
     pub freeze_nonce: Option<String>,
     pub held: platform::Modifiers,
@@ -155,6 +159,35 @@ pub struct Stage {
     aimed: Mutex<Option<Option<Aimed>>>,
     ending: Mutex<Option<oneshot::Sender<Option<Picked>>>>,
     running: tokio::sync::Mutex<()>,
+    // Held while the overlays are synced, so a warm-up and a session take turns instead of one dropping the other.
+    syncing: tokio::sync::Mutex<()>,
+    in_session: AtomicBool,
+    area_mode: AtomicBool,
+    sessions: AtomicU64,
+    // The session the overlays are painting, the overlays yet to say they have, and who waits for them.
+    ready: Mutex<Option<Ready>>,
+}
+
+struct Ready {
+    session: u64,
+    remaining: HashSet<String>,
+    notify: oneshot::Sender<()>,
+}
+
+// Marks a session as running for as long as it lives.
+struct InSession<'a>(&'a AtomicBool);
+
+impl<'a> InSession<'a> {
+    fn mark(flag: &'a AtomicBool) -> Self {
+        flag.store(true, Ordering::Release);
+        Self(flag)
+    }
+}
+
+impl Drop for InSession<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -171,8 +204,13 @@ impl Stage {
             .ok_or_else(|| format!("{label} is not an overlay"))
     }
 
+    async fn sync_overlays(&self, app: &AppHandle) -> tauri::Result<HashMap<String, Screen>> {
+        let _syncing = self.syncing.lock().await;
+        self.sync_overlays_locked(app)
+    }
+
     // One hidden overlay per display, placed on it: new displays get one, gone ones lose theirs, and moved ones are placed again.
-    fn sync_overlays(&self, app: &AppHandle) -> tauri::Result<HashMap<String, Screen>> {
+    fn sync_overlays_locked(&self, app: &AppHandle) -> tauri::Result<HashMap<String, Screen>> {
         let target: HashMap<String, Screen> = app
             .available_monitors()?
             .iter()
@@ -220,9 +258,45 @@ impl Stage {
     }
 
     // Readies the overlays while no session is running, so one that is never disturbs its own.
-    pub fn warm(&self, app: &AppHandle) {
-        if let Ok(_running) = self.running.try_lock() {
-            self.sync_overlays(app).ok();
+    // A session that starts meanwhile waits for the sync rather than being dropped.
+    pub async fn warm(&self, app: &AppHandle) {
+        if self.in_session.load(Ordering::Acquire) {
+            return;
+        }
+        let _syncing = self.syncing.lock().await;
+        if !self.in_session.load(Ordering::Acquire) {
+            self.sync_overlays_locked(app).ok();
+        }
+    }
+
+    pub fn set_area_mode(&self, active: bool) {
+        self.area_mode.store(active, Ordering::Release);
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn is_area_mode(&self) -> bool {
+        self.area_mode.load(Ordering::Acquire)
+    }
+
+    // Ends the session without a pick; does nothing when none is running.
+    pub fn cancel(&self) {
+        self.end(None);
+    }
+
+    // An overlay has painted the session, and the last one lets them all show.
+    fn ready(&self, label: &str, id: u64) {
+        let mut ready = locked(&self.ready);
+        let done = match ready.as_mut() {
+            Some(Ready {
+                session, remaining, ..
+            }) if *session == id => {
+                remaining.remove(label);
+                remaining.is_empty()
+            }
+            _ => false,
+        };
+        if done && let Some(Ready { notify, .. }) = ready.take() {
+            notify.send(()).ok();
         }
     }
 
@@ -234,7 +308,9 @@ impl Stage {
         });
     }
 
-    fn open(
+    // The overlays paint the session while still hidden, so none shows the last session's frame.
+    #[allow(clippy::too_many_arguments)]
+    async fn open(
         &self,
         app: &AppHandle,
         screens: HashMap<String, Screen>,
@@ -242,19 +318,40 @@ impl Stage {
         mode: &str,
         freeze_nonce: Option<&str>,
         warm_up: bool,
+        mask: platform::Modifiers,
     ) -> tauri::Result<()> {
+        // The shortcut that started the session is still held, and its own modifiers would pick a mode it did not ask for.
+        let live = platform::modifiers();
+        let held = platform::Modifiers {
+            shift: live.shift && !mask.shift,
+            command: live.command && !mask.command,
+        };
         let payload = SessionPayload {
+            id: self.sessions.fetch_add(1, Ordering::AcqRel) + 1,
             mode: mode.to_owned(),
             freeze_nonce: freeze_nonce.map(ToOwned::to_owned),
-            held: platform::modifiers(),
+            held,
         };
+        self.set_area_mode(mode == "area" || held.shift);
         *locked(&self.session_state) = Some(payload.clone());
         *locked(&self.screens) = screens.clone();
         *locked(&self.aimed) = None;
         platform::grab(app, warm_up)?;
+        let (notify, painted) = oneshot::channel();
+        *locked(&self.ready) = Some(Ready {
+            session: payload.id,
+            remaining: screens.keys().cloned().collect(),
+            notify,
+        });
+        for label in screens.keys() {
+            app.emit_to(label.as_str(), "session", &payload)?;
+        }
+        if !screens.is_empty() {
+            tokio::time::timeout(READY_WAIT, painted).await.ok();
+        }
+        *locked(&self.ready) = None;
         let mut focused = None;
         for (label, screen) in &screens {
-            app.emit_to(label.as_str(), "session", &payload)?;
             let Some(window) = app.get_webview_window(label) else {
                 continue;
             };
@@ -276,6 +373,8 @@ impl Stage {
 
     fn close(&self, app: &AppHandle) {
         platform::ungrab(app).ok();
+        self.set_area_mode(false);
+        *locked(&self.ready) = None;
         app.state::<FreezeBuffer>().clear();
         *locked(&self.aimed) = None;
         *locked(&self.session_state) = None;
@@ -334,11 +433,12 @@ impl Stage {
         picker: &Picker,
         mode: &str,
         hid_window: bool,
+        mask: platform::Modifiers,
     ) -> anyhow::Result<Option<String>> {
         picker.connect().await?;
         let warm_up = picker.prepare().await;
         // Synced before the freeze, so the frozen displays are the overlays'.
-        let screens = self.sync_overlays(app)?;
+        let screens = self.sync_overlays(app).await?;
         let freeze_nonce = match app.state::<Config>().freeze_frame() {
             true => {
                 if hid_window {
@@ -368,7 +468,9 @@ impl Stage {
             mode,
             freeze_nonce.as_deref(),
             warm_up,
-        )?;
+            mask,
+        )
+        .await?;
         let picked = ended.await.ok().flatten();
         let frozen =
             picked.and_then(|Picked { frame, .. }| app.state::<FreezeBuffer>().crop(frame));
@@ -511,11 +613,17 @@ fn keep(
 
 // The overlay starts pinned to the mode, as the extension's commands start its picker.
 pub async fn start(app: AppHandle, mode: String) {
+    start_with_mask(app, mode, platform::Modifiers::default()).await;
+}
+
+// A shortcut's own modifiers, still held as it fires, are masked out of the ones the overlay opens with.
+pub async fn start_with_mask(app: AppHandle, mode: String, mask: platform::Modifiers) {
     let stage = app.state::<Stage>();
     let picker = app.state::<Picker>();
     let Ok(_running) = stage.running.try_lock() else {
         return;
     };
+    let _in_session = InSession::mark(&stage.in_session);
     // Without them the overlay finds nothing and captures come out blank, so the library asks for them instead.
     if !platform::permissions().granted() {
         window::open_main(&app, None, None).ok();
@@ -529,7 +637,7 @@ pub async fn start(app: AppHandle, mode: String) {
     main.iter().for_each(|main| {
         main.hide().ok();
     });
-    crate::toast::hide(&app);
+    let hid_toast = crate::toast::hide(&app);
     let popup = app
         .get_webview_window(POPUP)
         .filter(|popup| popup.is_visible().unwrap_or(false));
@@ -537,7 +645,13 @@ pub async fn start(app: AppHandle, mode: String) {
         popup.hide().ok();
     });
     let captured = stage
-        .session(&app, &picker, &mode, shown || popup.is_some())
+        .session(
+            &app,
+            &picker,
+            &mode,
+            shown || popup.is_some() || hid_toast,
+            mask,
+        )
         .await;
     popup.iter().for_each(|popup| {
         popup.show().ok();
@@ -641,7 +755,19 @@ pub fn focus(window: WebviewWindow, stage: State<'_, Stage>) -> Result<(), Strin
 
 #[tauri::command]
 pub fn cancel(stage: State<'_, Stage>) {
-    stage.end(None);
+    stage.cancel();
+}
+
+// An overlay has painted the session it was sent and can show.
+#[tauri::command]
+pub fn overlay_ready(window: WebviewWindow, stage: State<'_, Stage>, id: u64) {
+    stage.ready(window.label(), id);
+}
+
+// The overlay switched into or out of Area mode, which takes the pointer instead of the aim.
+#[tauri::command]
+pub fn set_area_mode(stage: State<'_, Stage>, active: bool) {
+    stage.set_area_mode(active);
 }
 
 // An overlay that loads after the session event went out asks for it instead.
@@ -655,7 +781,6 @@ pub fn overlay_state(stage: State<'_, Stage>) -> Option<SessionPayload> {
 #[tauri::command]
 pub async fn sample_loupe(
     _window: WebviewWindow,
-    _picker: State<'_, Picker>,
     _stage: State<'_, Stage>,
     _x: f64,
     _y: f64,
@@ -669,7 +794,6 @@ pub async fn sample_loupe(
 #[tauri::command]
 pub async fn sample_loupe(
     window: WebviewWindow,
-    picker: State<'_, Picker>,
     stage: State<'_, Stage>,
     x: f64,
     y: f64,
@@ -687,16 +811,13 @@ pub async fn sample_loupe(
         |point| screen.native(point),
     );
     let frozen = window.state::<FreezeBuffer>().crop(frame);
+    // A live sample runs off the picker's thread, which the aim keeps busy.
     let captured = match frozen {
         Some(captured) => captured,
-        None => {
-            picker
-                .capture(CaptureRequest {
-                    frame,
-                    window_id: None,
-                })
-                .await
-        }
+        None => tauri::async_runtime::spawn_blocking(move || platform::capture_loupe(frame))
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|captured| captured),
     }
     .map_err(|error| format!("{error:#}"))?;
     let (width, height) = captured.image.dimensions();

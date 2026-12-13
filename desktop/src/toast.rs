@@ -1,12 +1,13 @@
 use crate::stage::Screen;
 use crate::store::{ShotStore, is_valid_id};
+use crate::tree::{Frame, Point};
 use serde::Serialize;
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tauri::{
-    AppHandle, Emitter, EventTarget, Manager, PhysicalPosition, PhysicalSize, State, WebviewUrl,
-    WebviewWindow, WebviewWindowBuilder,
+    AppHandle, Emitter, EventTarget, Manager, PhysicalPosition, PhysicalRect, PhysicalSize, State,
+    WebviewUrl, WebviewWindow, WebviewWindowBuilder,
 };
 
 pub const TOAST: &str = "toast";
@@ -15,6 +16,10 @@ const TOAST_SIZE: (f64, f64) = (368., 144.);
 const TOAST_MARGIN: f64 = 20.;
 const DISMISS_AFTER: Duration = Duration::from_millis(5000);
 const RESUME_AFTER: Duration = Duration::from_millis(2500);
+// How often a due toast checks again whether the pointer has left it, since a window that never activates may get no hover events.
+const HOVER_POLL: Duration = Duration::from_millis(500);
+// Staged drag copies kept besides the one being dragged.
+const DRAG_KEEP: usize = 5;
 // A pinned shot fits in this share of its display, and its shorter side is at least this many points.
 const PIN_SHARE: f64 = 0.6;
 const PIN_MIN_SIDE: f64 = 160.;
@@ -35,6 +40,8 @@ pub struct ToastShot {
 #[derive(Default)]
 struct Inner {
     current: Option<ToastShot>,
+    // Where the toast is on screen, in the units the pointer is read in.
+    frame: Option<Frame>,
     generation: u64,
     hovered: bool,
 }
@@ -48,9 +55,10 @@ impl ToastState {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub fn present(&self, shot: ToastShot) -> u64 {
+    pub fn present(&self, shot: ToastShot, frame: Frame) -> u64 {
         let mut inner = self.inner();
         inner.current = Some(shot);
+        inner.frame = Some(frame);
         inner.hovered = false;
         inner.generation += 1;
         inner.generation
@@ -80,7 +88,20 @@ impl ToastState {
         let mut inner = self.inner();
         inner.generation += 1;
         inner.current = None;
+        inner.frame = None;
         inner.hovered = false;
+    }
+
+    // Whether a timer armed at this generation still speaks for the toast on screen.
+    pub fn is_current_generation(&self, generation: u64) -> bool {
+        let inner = self.inner();
+        inner.generation == generation && inner.current.is_some()
+    }
+
+    pub fn cursor_inside(&self, point: Point) -> bool {
+        self.inner()
+            .frame
+            .is_some_and(|frame| frame.contains(point))
     }
 
     pub fn should_dismiss(&self, generation: u64) -> bool {
@@ -93,10 +114,18 @@ impl ToastState {
     }
 }
 
+// A pointer resting on the toast holds it, even where the window gets no hover events.
 fn schedule_dismiss(app: AppHandle, generation: u64, delay: Duration) {
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(delay).await;
-        if app.state::<ToastState>().should_dismiss(generation) {
+        let state = app.state::<ToastState>();
+        if state.is_current_generation(generation)
+            && crate::platform::cursor(&app).is_some_and(|point| state.cursor_inside(point))
+        {
+            schedule_dismiss(app.clone(), generation, HOVER_POLL);
+            return;
+        }
+        if state.should_dismiss(generation) {
             app.get_webview_window(TOAST).map(|window| window.hide());
         }
     });
@@ -173,21 +202,51 @@ fn sanitize_drag_name(filename: &str) -> String {
     format!("{stem}.png")
 }
 
+// The part of a display that the Dock, the menu bar and the taskbar leave free.
+fn work_screen(area: &PhysicalRect<i32, u32>, scale: f64) -> Screen {
+    Screen {
+        origin: area.position,
+        size: area.size,
+        scale,
+    }
+}
+
 fn active_screen(app: &AppHandle) -> Option<Screen> {
     crate::stage::monitor(app)
         .or_else(|| app.primary_monitor().ok().flatten())
-        .map(|monitor| Screen {
-            origin: *monitor.position(),
-            size: *monitor.size(),
-            scale: monitor.scale_factor(),
-        })
+        .map(|monitor| work_screen(monitor.work_area(), monitor.scale_factor()))
 }
 
 fn full_png(app: &AppHandle, id: &str) -> Result<Vec<u8>, String> {
-    app.state::<ShotStore>()
-        .read_asset("full", id)
+    is_valid_id(id)
+        .then(|| app.state::<ShotStore>().read_asset("full", id))
+        .flatten()
         .map(|(bytes, _)| bytes)
         .ok_or_else(|| format!("shot {id} not found"))
+}
+
+// Drops the oldest staged drag copies but the shot's own, so the cache stays small.
+fn prune_drag_folder(folder: &std::path::Path, keep: &str) -> std::io::Result<()> {
+    let mut staged = std::fs::read_dir(folder)?
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name() != keep)
+        .map(|entry| {
+            let modified = entry
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            (modified, entry.path())
+        })
+        .collect::<Vec<_>>();
+    staged.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
+    staged.into_iter().skip(DRAG_KEEP).for_each(|(_, path)| {
+        match path.is_dir() {
+            true => std::fs::remove_dir_all(&path),
+            false => std::fs::remove_file(&path),
+        }
+        .ok();
+    });
+    Ok(())
 }
 
 pub fn show(app: &AppHandle, shot_id: &str) -> tauri::Result<()> {
@@ -208,7 +267,9 @@ pub fn show(app: &AppHandle, shot_id: &str) -> tauri::Result<()> {
         return Ok(());
     };
     let place = toast_placement(&screen);
-    let generation = app.state::<ToastState>().present(shot.clone());
+    let generation = app
+        .state::<ToastState>()
+        .present(shot.clone(), place.native_frame());
     match app.get_webview_window(TOAST) {
         Some(existing) => {
             crate::platform::place(&existing, &place)?;
@@ -244,9 +305,14 @@ pub fn show(app: &AppHandle, shot_id: &str) -> tauri::Result<()> {
     Ok(())
 }
 
-pub fn hide(app: &AppHandle) {
+// Whether the toast was on screen, which a capture waits to clear the screen of.
+pub fn hide(app: &AppHandle) -> bool {
     app.state::<ToastState>().dismiss();
-    app.get_webview_window(TOAST).map(|window| window.hide());
+    app.get_webview_window(TOAST).is_some_and(|window| {
+        let visible = window.is_visible().unwrap_or(false);
+        window.hide().ok();
+        visible
+    })
 }
 
 #[tauri::command]
@@ -285,6 +351,7 @@ pub async fn toast_save(
 }
 
 // The drag carries a copy under the shot's file name, since the store names its files by ID.
+// Each shot stages in a folder of its own, so two with the same title never overwrite each other's copy.
 #[tauri::command]
 pub async fn toast_drag(
     window: WebviewWindow,
@@ -292,12 +359,18 @@ pub async fn toast_drag(
     id: String,
     filename: String,
 ) -> Result<(), String> {
-    let source = app
-        .state::<ShotStore>()
-        .full_path(&id)
+    let source = is_valid_id(&id)
+        .then(|| app.state::<ShotStore>().full_path(&id))
+        .flatten()
         .ok_or_else(|| format!("shot {id} not found"))?;
     let staged = || -> anyhow::Result<PathBuf> {
-        let folder = app.path().app_cache_dir()?.join("drag");
+        let root = app.path().app_cache_dir()?.join("drag");
+        std::fs::create_dir_all(&root)?;
+        prune_drag_folder(&root, &id).ok();
+        let folder = root.join(&id);
+        if folder.is_dir() {
+            std::fs::remove_dir_all(&folder)?;
+        }
         std::fs::create_dir_all(&folder)?;
         let path = folder.join(sanitize_drag_name(&filename));
         std::fs::copy(&source, &path)?;
@@ -350,8 +423,8 @@ pub async fn pin_shot(app: AppHandle, id: String) -> Result<(), String> {
     .visible(false)
     .build()
     .map_err(failed)?;
-    crate::platform::floating(&window).map_err(failed)?;
-    crate::platform::place(&window, &place).map_err(failed)?;
+    crate::platform::pin_window(&window).map_err(failed)?;
+    crate::platform::reposition(&window, &place).map_err(failed)?;
     window.show().map_err(failed)?;
     hide(&app);
     Ok(())
@@ -374,6 +447,15 @@ mod tests {
         }
     }
 
+    fn frame() -> Frame {
+        Frame {
+            x: 100.,
+            y: 50.,
+            width: 368.,
+            height: 144.,
+        }
+    }
+
     fn screen(x: i32, y: i32, width: u32, height: u32, scale: f64) -> Screen {
         Screen {
             origin: PhysicalPosition::new(x, y),
@@ -385,8 +467,8 @@ mod tests {
     #[test]
     fn a_new_shot_outlives_the_earlier_timer() {
         let state = ToastState::default();
-        let first = state.present(shot("a"));
-        let second = state.present(shot("b"));
+        let first = state.present(shot("a"), frame());
+        let second = state.present(shot("b"), frame());
         assert_ne!(first, second);
         assert!(!state.should_dismiss(first));
         assert_eq!(state.current(), Some(shot("b")));
@@ -398,7 +480,7 @@ mod tests {
     #[test]
     fn hovering_holds_the_toast() {
         let state = ToastState::default();
-        let generation = state.present(shot("a"));
+        let generation = state.present(shot("a"), frame());
         assert_eq!(state.set_hovered(true), None);
         assert!(!state.should_dismiss(generation));
         assert_eq!(state.current(), Some(shot("a")));
@@ -407,7 +489,7 @@ mod tests {
     #[test]
     fn leaving_rearms_a_fresh_timer() {
         let state = ToastState::default();
-        let generation = state.present(shot("a"));
+        let generation = state.present(shot("a"), frame());
         state.set_hovered(true);
         let resumed = state.set_hovered(false).unwrap();
         assert!(!state.should_dismiss(generation));
@@ -419,12 +501,49 @@ mod tests {
     #[test]
     fn dismissing_clears_and_disarms() {
         let state = ToastState::default();
-        let generation = state.present(shot("a"));
+        let generation = state.present(shot("a"), frame());
         state.set_hovered(true);
         state.dismiss();
         assert_eq!(state.current(), None);
         assert!(!state.should_dismiss(generation));
         assert_eq!(state.set_hovered(false), None);
+    }
+
+    #[test]
+    fn knows_when_the_pointer_rests_on_the_toast() {
+        let state = ToastState::default();
+        assert!(!state.cursor_inside(Point { x: 120., y: 60. }));
+        let generation = state.present(shot("a"), frame());
+        assert!(state.is_current_generation(generation));
+        assert!(state.cursor_inside(Point { x: 120., y: 60. }));
+        assert!(!state.cursor_inside(Point { x: 99., y: 60. }));
+        assert!(!state.cursor_inside(Point { x: 120., y: 195. }));
+        state.dismiss();
+        assert!(!state.is_current_generation(generation));
+        assert!(!state.cursor_inside(Point { x: 120., y: 60. }));
+    }
+
+    #[test]
+    fn a_stale_timer_is_not_current() {
+        let state = ToastState::default();
+        let first = state.present(shot("a"), frame());
+        let second = state.present(shot("b"), frame());
+        assert!(!state.is_current_generation(first));
+        assert!(state.is_current_generation(second));
+        assert!(state.should_dismiss(second));
+        assert!(!state.is_current_generation(second));
+    }
+
+    #[test]
+    fn places_the_toast_above_the_dock_and_under_the_menu_bar() {
+        // A 1440x900 display at 2x with a 25-point menu bar and a 70-point Dock.
+        let area = PhysicalRect {
+            position: PhysicalPosition::new(0, 50),
+            size: PhysicalSize::new(2880, 1610),
+        };
+        let work = work_screen(&area, 2.);
+        assert_eq!(work, screen(0, 50, 2880, 1610, 2.));
+        assert_eq!(toast_placement(&work), screen(2104, 1332, 736, 288, 2.));
     }
 
     #[test]

@@ -27,6 +27,7 @@
   const currentWindow = getCurrentWebviewWindow()
 
   let shot = $state.raw<ToastShot | null>(null)
+  let macos = $state(false)
   let feedback = $state<Feedback>(null)
   let feedbackTimer: ReturnType<typeof setTimeout> | null = null
   let dragStart: { readonly x: number; readonly y: number } | null = null
@@ -151,27 +152,31 @@
     void invoke('toast_hover', { hovered }).catch(() => undefined)
   }
 
-  const onThumbDown = ({ button, clientX, clientY }: PointerEvent) => {
-    if (button !== 0) {
+  const onDragDown = ({ button, clientX, clientY }: PointerEvent) => {
+    if (!macos || button !== 0) {
       return
     }
     dragStart = { x: clientX, y: clientY }
     dragged = false
   }
 
-  const onThumbMove = ({ clientX, clientY }: PointerEvent) => {
+  const onDragMove = ({ clientX, clientY }: PointerEvent) => {
     match(dragStart)
       .with(P.nonNullable, ({ x, y }) => {
         if (Math.hypot(clientX - x, clientY - y) >= DRAG_THRESHOLD) {
           dragStart = null
           dragged = true
           triggerDrag()
+          // Native NSDraggingSession consumes the mouseup before WebKit sees it.
+          setTimeout(() => {
+            dragged = false
+          }, 250)
         }
       })
       .otherwise(() => undefined)
   }
 
-  const onThumbUp = () => {
+  const onDragUp = () => {
     dragStart = null
   }
 
@@ -186,6 +191,12 @@
   const unlisten = currentWindow.listen<ToastShot>('toast-shot', ({ payload }) => {
     showShot(payload)
   })
+
+  void invoke<boolean>('is_macos')
+    .then((value) => {
+      macos = value
+    })
+    .catch(() => undefined)
 
   void invoke<ToastShot | null>('toast_current')
     .then((current) => {
@@ -218,12 +229,13 @@
       <button
         type="button"
         class="preview"
+        class:draggable={macos}
         title={say('annotate')}
         aria-label={say('annotate')}
-        onpointerdown={onThumbDown}
-        onpointermove={onThumbMove}
-        onpointerup={onThumbUp}
-        onpointercancel={onThumbUp}
+        onpointerdown={onDragDown}
+        onpointermove={onDragMove}
+        onpointerup={onDragUp}
+        onpointercancel={onDragUp}
         onclick={onThumbClick}>
         <img
           class="thumb"
@@ -304,18 +316,28 @@
             onclick={pinShot}>
             <Symbol name="window" size="14px" />
           </button>
-          <button
-            type="button"
-            class="action drag-handle"
-            title={say('dragFile')}
-            aria-label={say('dragFile')}
-            onpointerdown={({ button }) => {
-              if (button === 0) {
-                triggerDrag()
-              }
-            }}>
-            <Symbol name="expand" size="14px" />
-          </button>
+          {#if macos}
+            <button
+              type="button"
+              class="action drag-handle"
+              title={say('dragFile')}
+              aria-label={say('dragFile')}
+              onpointerdown={onDragDown}
+              onpointermove={onDragMove}
+              onpointerup={onDragUp}
+              onpointercancel={onDragUp}>
+              <Symbol name="expand" size="14px" />
+            </button>
+          {:else}
+            <button
+              type="button"
+              class="action"
+              title={say('showInFolder')}
+              aria-label={say('showInFolder')}
+              onclick={triggerDrag}>
+              <Symbol name="expand" size="14px" />
+            </button>
+          {/if}
         </div>
       </div>
     </div>
@@ -365,7 +387,7 @@
     border: 1px solid oklch(var(--bc) / 0.12);
     border-radius: 10px;
     overflow: hidden;
-    cursor: grab;
+    cursor: pointer;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -375,8 +397,11 @@
       )
       50% / 12px 12px;
 
-    &:active {
-      cursor: grabbing;
+    &.draggable {
+      cursor: grab;
+      &:active {
+        cursor: grabbing;
+      }
     }
     &:hover {
       border-color: oklch(var(--bc) / 0.28);

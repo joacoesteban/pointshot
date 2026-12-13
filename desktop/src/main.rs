@@ -23,9 +23,14 @@ use stage::{MAIN, Stage};
 use store::ShotStore;
 use tauri::{Manager, RunEvent, WindowEvent};
 use tauri_plugin_autostart::MacosLauncher;
-use tauri_plugin_global_shortcut::ShortcutState;
+use tauri_plugin_global_shortcut::{Modifiers as ShortcutModifiers, ShortcutState};
 
 const BACKGROUND_ARG: &str = "--background";
+// The modifier the overlay reads as Command: the Command key on macOS, Control elsewhere.
+#[cfg(target_os = "macos")]
+const COMMAND_MOD: ShortcutModifiers = ShortcutModifiers::SUPER;
+#[cfg(not(target_os = "macos"))]
+const COMMAND_MOD: ShortcutModifiers = ShortcutModifiers::CONTROL;
 
 fn main() {
     tauri::Builder::default()
@@ -56,7 +61,15 @@ fn main() {
                                 );
                             }
                             _ => {
-                                tauri::async_runtime::spawn(stage::start(app.clone(), action));
+                                let mask = platform::Modifiers {
+                                    shift: shortcut.mods.contains(ShortcutModifiers::SHIFT),
+                                    command: shortcut.mods.contains(COMMAND_MOD),
+                                };
+                                tauri::async_runtime::spawn(stage::start_with_mask(
+                                    app.clone(),
+                                    action,
+                                    mask,
+                                ));
                             }
                         }
                     }
@@ -91,7 +104,7 @@ fn main() {
             platform::watch_screens(app.handle());
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
-                handle.state::<Stage>().warm(&handle);
+                handle.state::<Stage>().warm(&handle).await;
             });
             let background =
                 std::env::args().any(|arg| arg == BACKGROUND_ARG) && platform::tray_supported();
@@ -105,6 +118,10 @@ fn main() {
         .on_window_event(|window, event| match (window.label(), event) {
             (MAIN, WindowEvent::Destroyed) => {
                 window::main_destroyed(window.app_handle());
+                // The hidden overlays and toast are windows too, so without a tray to stay in, closing the library quits outright.
+                if !platform::tray_supported() {
+                    window.app_handle().exit(0);
+                }
             }
             (label, WindowEvent::Destroyed) => window.state::<Stage>().closed(label),
             _ => {}
@@ -117,6 +134,8 @@ fn main() {
             stage::pick,
             stage::focus,
             stage::cancel,
+            stage::overlay_ready,
+            stage::set_area_mode,
             stage::overlay_state,
             stage::sample_loupe,
             toast::toast_current,

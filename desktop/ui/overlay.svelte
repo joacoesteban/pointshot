@@ -32,6 +32,7 @@
   }
 
   type SessionPayload = {
+    readonly id: number
     readonly mode: string
     readonly freezeNonce: string | null
     readonly held: Held
@@ -73,12 +74,19 @@
 
   // On macOS the event tap sends clicks and drags, and the element pressed keeps them until the release, as pointer capture would.
   let pressed: Element | null = null
+  let lastSessionId = 0
+  let endedSessionId = 0
 
   const applySession = ({
+    id,
     mode: nextMode,
     freezeNonce,
     held: initialHeld,
   }: SessionPayload) => {
+    if (id <= lastSessionId || id <= endedSessionId) {
+      return
+    }
+    lastSessionId = id
     aimed = null
     marquee = null
     pressed = null
@@ -88,9 +96,13 @@
     frozenReady = false
     frozenUrl = freezeUrlOf(freezeNonce)
     active = true
+    requestAnimationFrame(() => {
+      void invoke('overlay_ready', { id }).catch(() => undefined)
+    })
   }
 
   const resetSession = () => {
+    endedSessionId = Math.max(endedSessionId, lastSessionId)
     active = false
     aimed = null
     marquee = null
@@ -106,6 +118,11 @@
       .with('element', 'area', 'visible', 'page', (mode) => mode)
       .otherwise(() => pinned),
   )
+
+  $effect(() => {
+    const inArea = active && mode === 'area'
+    void invoke('set_area_mode', { active: inArea }).catch(() => undefined)
+  })
 
   const outline = ({
     frame: { x, y, width, height },
@@ -330,6 +347,7 @@
         class="frozen"
         bind:this={frozenImage}
         src={frozenUrl}
+        crossorigin="anonymous"
         alt=""
         draggable="false"
         onload={() => {

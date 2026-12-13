@@ -8,12 +8,12 @@ mod macos_capture;
 mod windows;
 
 #[cfg(target_os = "linux")]
-pub use linux::{Accessibility, focus, tray_supported, ungrab};
+pub use linux::{Accessibility, floating, focus, tray_supported, ungrab};
 #[cfg(target_os = "macos")]
 pub use macos::{
-    Accessibility, cursor, floating, grab, grant, logical_code, modifiers, offstage_delay, overlay,
-    permissions, physical_code, pixels_per_unit, place, start_drag, ungrab, watch_layout,
-    watch_screens,
+    Accessibility, capture_loupe, cursor, floating, grab, grant, logical_code, modifiers,
+    offstage_delay, overlay, permissions, physical_code, pin_window, pixels_per_unit, place,
+    reposition, start_drag, ungrab, watch_layout, watch_screens,
 };
 #[cfg(target_os = "macos")]
 pub use macos_capture::write_clipboard_png;
@@ -35,9 +35,10 @@ pub fn modifiers() -> Modifiers {
 #[cfg(not(target_os = "macos"))]
 pub fn watch_screens(_: &tauri::AppHandle) {}
 
-#[cfg(target_os = "linux")]
-pub fn floating(_: &tauri::WebviewWindow) -> tauri::Result<()> {
-    Ok(())
+// Elsewhere a pinned capture floats as a toast does.
+#[cfg(not(target_os = "macos"))]
+pub fn pin_window(window: &tauri::WebviewWindow) -> tauri::Result<()> {
+    floating(window)
 }
 
 // Without a native drag-out, the file shows in its folder for the user to drag from there.
@@ -101,6 +102,14 @@ pub fn watch_layout(_: &tauri::AppHandle) {}
 
 #[cfg(not(target_os = "macos"))]
 pub fn place(window: &tauri::WebviewWindow, screen: &crate::stage::Screen) -> tauri::Result<()> {
+    reposition(window, screen)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn reposition(
+    window: &tauri::WebviewWindow,
+    screen: &crate::stage::Screen,
+) -> tauri::Result<()> {
     window.set_position(screen.origin)?;
     window.set_size(screen.size)
 }

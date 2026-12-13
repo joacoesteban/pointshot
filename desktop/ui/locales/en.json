@@ -148,7 +148,10 @@
   "unpin": {
     "message": "Close pinned screenshot"
   },
+  "showInFolder": {
+    "message": "Show in folder"
+  },
   "hintAreaTools": {
-    "message": "Space to move · Shift for square"
+    "message": "Space to move · ⇧ for square"
   }
 }

@@ -148,7 +148,10 @@
   "unpin": {
     "message": "Cerrar captura fijada"
   },
+  "showInFolder": {
+    "message": "Mostrar en carpeta"
+  },
   "hintAreaTools": {
-    "message": "Espacio para mover · Shift para cuadrado"
+    "message": "Espacio para mover · ⇧ para cuadrado"
   }
 }

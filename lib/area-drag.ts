@@ -16,7 +16,10 @@ export type LoupeAnchor = {
   readonly top: number
 }
 
-export type BadgePlacement = 'above' | 'inside'
+export type BadgePlacement = {
+  readonly vertical: 'above' | 'inside'
+  readonly horizontal: 'left' | 'right'
+}
 
 const clamp = (value: number, min: number, max: number) =>
   Math.min(Math.max(value, min), Math.max(min, max))
@@ -165,11 +168,20 @@ export class AreaDrag {
     this.current = null
   }
 
-  static badgePlacement({ top }: Area): BadgePlacement {
-    return match(top < 36)
+  static badgePlacement(
+    { left, top }: Area,
+    { width }: Viewport,
+    badgeWidth = 260,
+  ): BadgePlacement {
+    const vertical = match(top < 36)
       .with(true, () => 'inside' as const)
       .with(false, () => 'above' as const)
       .exhaustive()
+    const horizontal = match(left + badgeWidth > width - 8)
+      .with(true, () => 'right' as const)
+      .with(false, () => 'left' as const)
+      .exhaustive()
+    return { vertical, horizontal }
   }
 
   static loupePosition(

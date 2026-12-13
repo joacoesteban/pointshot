@@ -77,13 +77,25 @@ describe('AreaDrag', () => {
     expect(clamped).toEqual({ left: 850, top: 720, width: 150, height: 80 })
   })
 
-  it('flips badge placement inside when the marquee is near the top edge', () => {
+  it('flips badge placement vertically near top edge and horizontally near right edge', () => {
     expect(
-      AreaDrag.badgePlacement({ left: 10, top: 50, width: 100, height: 100 }),
-    ).toBe('above')
+      AreaDrag.badgePlacement(
+        { left: 10, top: 50, width: 100, height: 100 },
+        VIEWPORT,
+      ),
+    ).toEqual({ vertical: 'above', horizontal: 'left' })
     expect(
-      AreaDrag.badgePlacement({ left: 10, top: 12, width: 100, height: 100 }),
-    ).toBe('inside')
+      AreaDrag.badgePlacement(
+        { left: 10, top: 12, width: 100, height: 100 },
+        VIEWPORT,
+      ),
+    ).toEqual({ vertical: 'inside', horizontal: 'left' })
+    expect(
+      AreaDrag.badgePlacement(
+        { left: 820, top: 50, width: 100, height: 100 },
+        VIEWPORT,
+      ),
+    ).toEqual({ vertical: 'above', horizontal: 'right' })
   })
 
   it('flips loupe placement away from right and bottom screen edges', () => {

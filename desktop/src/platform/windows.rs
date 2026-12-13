@@ -3,7 +3,7 @@ use crate::picker::Source;
 use crate::platform::{Key, Modifiers};
 use crate::tree::{Frame, Point, Tree};
 use std::cell::{Cell, RefCell};
-use tauri::{AppHandle, Emitter, WebviewWindow};
+use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::System::Com::{
@@ -253,6 +253,10 @@ fn forward(
             .iter()
             .any(|key| unsafe { GetAsyncKeyState(key.0.into()) } < 0),
     };
+    // Escape ends the session from Rust too, so an overlay whose webview stopped answering never traps the user.
+    if down && key == "Escape" {
+        window.app_handle().state::<crate::stage::Stage>().cancel();
+    }
     let kind = match down {
         true => "keydown",
         false => "keyup",

@@ -368,6 +368,11 @@ impl Tree for Accessibility {
     }
 }
 
+// A toast or a pinned capture never takes focus from the app the user is in.
+pub fn floating(window: &WebviewWindow) -> tauri::Result<()> {
+    window.set_focusable(false)
+}
+
 // libappindicator-sys panics where it cannot unwind when neither library loads, so the tray is only made when one does.
 pub fn tray_supported() -> bool {
     [

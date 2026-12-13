@@ -31,7 +31,8 @@ use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSApplication, NSDragOperation, NSDraggingContext, NSDraggingItem, NSDraggingSession,
-    NSDraggingSource, NSImage, NSRunningApplication, NSWindow, NSWindowCollectionBehavior,
+    NSDraggingSource, NSEvent, NSEventType, NSImage, NSRunningApplication, NSWindow,
+    NSWindowCollectionBehavior,
 };
 use objc2_foundation::{NSArray, NSPoint, NSRect, NSSize, NSString, NSURL};
 use serde::Serialize;
@@ -75,6 +76,8 @@ const PROBE_CHILDREN: usize = 8;
 const REAIM_DELAY: Duration = Duration::from_millis(750);
 // The menu bar sits at kCGMainMenuWindowLevel (24), above Tauri's always-on-top level, so the overlay takes the pop-up menu level.
 const OVER_MENU_BAR: isize = 101;
+// NSFloatingWindowLevel: a pinned capture stays above normal windows but under the menu bar and the Dock.
+const FLOATING_LEVEL: isize = 3;
 const TAPPED: [CGEventType; 10] = [
     CGEventType::KeyDown,
     CGEventType::KeyUp,
@@ -873,6 +876,11 @@ impl Accessibility {
     }
 }
 
+// Samples the screen for Area mode's loupe without the picker's thread, which the aim needs.
+pub fn capture_loupe(frame: Frame) -> anyhow::Result<CapturedImage> {
+    macos_capture::capture_frame(frame, std::process::id() as i32)
+}
+
 // ScreenCaptureKit leaves Pointshot's own windows out, so the overlays need no time to leave the screen.
 pub fn offstage_delay() -> Duration {
     Duration::ZERO
@@ -1114,7 +1122,7 @@ extern "C" fn screens_changed(
 ) {
     if let Some(app) = SCREENS_APP.get().cloned() {
         tauri::async_runtime::spawn(async move {
-            app.state::<Stage>().warm(&app);
+            app.state::<Stage>().warm(&app).await;
         });
     }
 }
@@ -1158,11 +1166,7 @@ fn native(
 }
 
 pub fn place(window: &WebviewWindow, screen: &Screen) -> tauri::Result<()> {
-    window.set_position(LogicalPosition::new(
-        f64::from(screen.origin.x) / screen.scale,
-        f64::from(screen.origin.y) / screen.scale,
-    ))?;
-    window.set_size(screen.size.to_logical::<f64>(screen.scale))?;
+    reposition(window, screen)?;
     native(window, |window| window.setLevel(OVER_MENU_BAR))
 }
 
@@ -1196,6 +1200,29 @@ pub fn floating(window: &WebviewWindow) -> tauri::Result<()> {
     })
 }
 
+// A pinned capture floats like a toast, but at the floating level, so it never covers the menu bar or the Dock.
+pub fn pin_window(window: &WebviewWindow) -> tauri::Result<()> {
+    native(window, |window| {
+        if window.respondsToSelector(sel!(_setPreventsActivation:)) {
+            let () = unsafe { msg_send![window, _setPreventsActivation: true] };
+        }
+        window.setCollectionBehavior(
+            NSWindowCollectionBehavior::CanJoinAllSpaces
+                | NSWindowCollectionBehavior::FullScreenAuxiliary,
+        );
+        window.setLevel(FLOATING_LEVEL);
+    })
+}
+
+// Sizes and moves a window without touching its level, which `place` raises over the menu bar.
+pub fn reposition(window: &WebviewWindow, screen: &Screen) -> tauri::Result<()> {
+    window.set_position(LogicalPosition::new(
+        f64::from(screen.origin.x) / screen.scale,
+        f64::from(screen.origin.y) / screen.scale,
+    ))?;
+    window.set_size(screen.size.to_logical::<f64>(screen.scale))
+}
+
 // Drags the file out of the window as Finder would, from the mouse-down that started it.
 pub fn start_drag(window: &WebviewWindow, path: &std::path::Path) -> Result<(), String> {
     let path = path.to_string_lossy().into_owned();
@@ -1207,9 +1234,18 @@ pub fn start_drag(window: &WebviewWindow, path: &std::path::Path) -> Result<(), 
         let view = ns_window
             .contentView()
             .ok_or("the window has no content view")?;
+        // Only a left button still down in this window can start a drag; a stale event would start one the user never made.
         let event = NSApplication::sharedApplication(mtm)
             .currentEvent()
-            .ok_or("no active pointer event for drag")?;
+            .filter(|event| {
+                matches!(
+                    event.r#type(),
+                    NSEventType::LeftMouseDown | NSEventType::LeftMouseDragged
+                ) && event.window(mtm).is_some_and(|window| {
+                    std::ptr::eq(Retained::as_ptr(&window), ns_window as *const NSWindow)
+                }) && NSEvent::pressedMouseButtons() & 1 != 0
+            })
+            .ok_or_else(|| "no active drag event".to_owned())?;
         let path = NSString::from_str(&path);
         let url = NSURL::fileURLWithPath(&path);
         let item = NSDraggingItem::initWithPasteboardWriter(
@@ -1423,6 +1459,10 @@ fn key(app: &AppHandle, kind: CGEventType, event: &CGEvent) -> CallbackResult {
     let Some((key, code)) = named(keycode) else {
         return pass;
     };
+    // Escape ends the session from Rust too, so an overlay whose webview stopped answering never traps the user.
+    if matches!(kind, CGEventType::KeyDown) && keycode == KeyCode::ESCAPE {
+        app.state::<Stage>().cancel();
+    }
     let Some((label, _)) = cursor(app).and_then(|point| app.state::<Stage>().under(point)) else {
         return pass;
     };
@@ -1473,7 +1513,7 @@ fn named(code: CGKeyCode) -> Option<(&'static str, &'static str)> {
     }
 }
 
-// Mouse moves aim directly in Rust and pass through (WindowServer ignores dropping them for hardware cursors anyway), and reach the overlay too for Area mode's loupe.
+// Mouse moves pass through (WindowServer ignores dropping them for hardware cursors anyway) and either aim directly in Rust or, in Area mode, reach the overlay for its loupe.
 // Clicks and drags are swallowed so the app underneath never reacts, with moves and drags coalesced before reaching the webview.
 fn pointer(
     app: &AppHandle,
@@ -1486,10 +1526,18 @@ fn pointer(
     let CGPoint { x, y } = event.location();
     let point = Point { x, y };
     match kind {
+        // Area mode needs the pointer in the overlay for its selection and loupe, and the other modes only the aim.
         CGEventType::MouseMoved => {
-            aim.send_replace(Some(point));
-            if let Some(target) = app.state::<Stage>().under(point) {
-                moved.send_replace(Some(target));
+            let stage = app.state::<Stage>();
+            match stage.is_area_mode() {
+                true => {
+                    if let Some(target) = stage.under(point) {
+                        moved.send_replace(Some(target));
+                    }
+                }
+                false => {
+                    aim.send_replace(Some(point));
+                }
             }
             CallbackResult::Keep
         }
@@ -1508,6 +1556,13 @@ fn pointer(
                 CGEventType::RightMouseUp => ("up", 2),
                 _ => return CallbackResult::Keep,
             };
+            // A move still queued would reach the overlay after the press and drag a sliver.
+            if matches!(
+                kind,
+                CGEventType::LeftMouseDown | CGEventType::RightMouseDown
+            ) {
+                moved.send_replace(None);
+            }
             if let Some((label, Point { x, y })) = app.state::<Stage>().under(point) {
                 if matches!(kind, CGEventType::LeftMouseUp | CGEventType::RightMouseUp) {
                     moved.send_replace(None);

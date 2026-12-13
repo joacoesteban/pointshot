@@ -44,12 +44,14 @@
   const MIN_SIDE = 4
   const SAMPLE_CELLS = 15
   const CELL_PX = 8
+  const MIN_SAMPLE_MS = 60
   const LOUPE_CANVAS = SAMPLE_CELLS * CELL_PX
   const LOUPE_BOX_HEIGHT = LOUPE_CANVAS + 28
 
   const drag = new AreaDrag()
   const bag = new DisposeBag()
   const sampleRequests$ = new Subject<Point>()
+  const offscreen = document.createElement('canvas')
 
   let rect = $state.raw<Area | null>(null)
   let pointer = $state.raw<Point | null>(null)
@@ -61,8 +63,11 @@
 
   const badgePlacement = $derived(
     match(rect)
-      .with(P.nonNullable, (area) => AreaDrag.badgePlacement(area))
-      .otherwise(() => 'above' as const),
+      .with(P.nonNullable, (area) => AreaDrag.badgePlacement(area, viewport))
+      .otherwise(() => ({
+        vertical: 'above' as const,
+        horizontal: 'left' as const,
+      })),
   )
 
   const loupePosition = $derived(
@@ -124,7 +129,7 @@
     }
     const scaleX = image.naturalWidth / width
     const scaleY = image.naturalHeight / height
-    const half = Math.floor(SAMPLE_CELLS / 2)
+    const half = SAMPLE_CELLS / 2
     const sx = (x - half) * scaleX
     const sy = (y - half) * scaleY
     const sw = SAMPLE_CELLS * scaleX
@@ -142,10 +147,13 @@
     ctx: CanvasRenderingContext2D,
     { width: patchWidth, height: patchHeight, rgba }: LoupePatch,
   ) => {
-    if (patchWidth <= 0 || patchHeight <= 0) {
+    if (
+      patchWidth <= 0 ||
+      patchHeight <= 0 ||
+      rgba.length !== patchWidth * patchHeight * 4
+    ) {
       return
     }
-    const offscreen = document.createElement('canvas')
     offscreen.width = patchWidth
     offscreen.height = patchHeight
     const offCtx = offscreen.getContext('2d')
@@ -175,21 +183,26 @@
     drawGrid(ctx)
   }
 
-  // Without a frozen backdrop, sample a tiny live patch on macOS (ScreenCaptureKit excludes Pointshot's overlays).
+  // Without a frozen backdrop, sample a tiny live patch on macOS at most ~16fps (ScreenCaptureKit excludes overlays).
   sampleRequests$
     .pipe(
       throttle(
         ({ x, y }) =>
           from(
-            invoke<LoupePatch | null>('sample_loupe', {
-              x,
-              y,
-              size: SAMPLE_CELLS,
-            })
-              .then((patch) => {
-                livePatch = patch
+            Promise.all([
+              invoke<LoupePatch | null>('sample_loupe', {
+                x,
+                y,
+                size: SAMPLE_CELLS,
               })
-              .catch(() => undefined),
+                .then((patch) => {
+                  livePatch = patch
+                })
+                .catch(() => undefined),
+              new Promise<void>((resolve) => {
+                setTimeout(resolve, MIN_SAMPLE_MS)
+              }),
+            ]),
           ),
         { leading: true, trailing: true },
       ),
@@ -202,32 +215,40 @@
   })
 
   $effect(() => {
+    const modifiers = { space, shift }
+    const bounds = viewport
     if (drag.active) {
-      rect = drag.update(viewport, { space, shift })
+      rect = drag.update(bounds, modifiers)
     }
   })
 
   $effect(() => {
     const canvas = loupeCanvas
     const currentPointer = pointer
-    if (canvas === null || currentPointer === null) {
+    if (
+      canvas === null ||
+      currentPointer === null ||
+      !frozenReady ||
+      frozenImage === null
+    ) {
       return
     }
     const ctx = canvas.getContext('2d', { willReadFrequently: true })
-    if (ctx === null) {
+    if (ctx !== null) {
+      renderFromFrozen(ctx, frozenImage, currentPointer)
+    }
+  })
+
+  $effect(() => {
+    const canvas = loupeCanvas
+    const patch = livePatch
+    if (canvas === null || patch === null || (frozenReady && frozenImage !== null)) {
       return
     }
-    match({ frozenReady, frozenImage, livePatch })
-      .with(
-        { frozenReady: true, frozenImage: P.nonNullable },
-        ({ frozenImage: image }) => {
-          renderFromFrozen(ctx, image, currentPointer)
-        },
-      )
-      .with({ livePatch: P.nonNullable }, ({ livePatch: patch }) => {
-        renderFromPatch(ctx, patch)
-      })
-      .otherwise(() => undefined)
+    const ctx = canvas.getContext('2d', { willReadFrequently: true })
+    if (ctx !== null) {
+      renderFromPatch(ctx, patch)
+    }
   })
 
   onDestroy(() => {
@@ -305,6 +326,7 @@
   onpointerup={up}
   oncontextmenu={(event) => {
     event.preventDefault()
+    event.stopPropagation()
     oncancel()
   }}>
   {#if rect}
@@ -316,7 +338,8 @@
       style:height={`${String(rect.height)}px`}>
       <span
         class="tag bg-blur bg-blur:soft bg-blur:round"
-        class:inside={badgePlacement === 'inside'}>
+        class:inside={badgePlacement.vertical === 'inside'}
+        class:right={badgePlacement.horizontal === 'right'}>
         <span class="dims">
           {Math.round(rect.width)} × {Math.round(rect.height)}
         </span>
@@ -386,6 +409,16 @@
       top: 8px;
       left: 8px;
       bottom: auto;
+    }
+
+    &.right {
+      left: auto;
+      right: -1px;
+    }
+
+    &.inside.right {
+      left: auto;
+      right: 8px;
     }
   }
 
