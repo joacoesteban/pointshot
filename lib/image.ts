@@ -9,6 +9,28 @@ const WEBP = 'image/webp'
 const THUMBNAIL_SIZE = 480
 
 export class Img {
+  static urlToBlob(url: string): ResultAsync<Blob, CaptureError> {
+    return match(url)
+      .with(P.string.startsWith('data:'), (dataUrl) =>
+        okAsync<Blob, CaptureError>(Img.dataUrlToBlob(dataUrl)),
+      )
+      .otherwise((target) =>
+        ResultAsync.fromPromise(
+          fetch(target).then((response) =>
+            match(response.ok)
+              .with(true, () => response.blob())
+              .with(false, () =>
+                Promise.reject(
+                  new Error(`Could not load image (${String(response.status)})`),
+                ),
+              )
+              .exhaustive(),
+          ),
+          toError(CaptureError),
+        ),
+      )
+  }
+
   static dataUrlToBlob(dataUrl: string): Blob {
     const [header = '', body = ''] = dataUrl.split(',')
     const type = match(/^data:([^;]+)/.exec(header))
@@ -47,14 +69,15 @@ export class Img {
 
   // JPEG has no transparency, so transparent corners come out white instead of black.
   static encode(
-    dataUrl: string,
+    url: string,
     format: Format,
     quality: number,
   ): ResultAsync<string, CaptureError> {
     return match(format)
-      .with('png', () => okAsync<string, CaptureError>(dataUrl))
+      .with('png', () => okAsync<string, CaptureError>(url))
       .otherwise((format) =>
-        Img.bitmap(Img.dataUrlToBlob(dataUrl))
+        Img.urlToBlob(url)
+          .andThen((blob) => Img.bitmap(blob))
           .andThen((bitmap) => {
             const canvas = new OffscreenCanvas(bitmap.width, bitmap.height)
             const context = canvas.getContext('2d')

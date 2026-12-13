@@ -1,4 +1,5 @@
 <script lang="ts">
+  import type { Snippet } from 'svelte'
   import toast from 'svelte-french-toast'
   import { match, P } from 'ts-pattern'
   import { browser } from 'wxt/browser'
@@ -15,11 +16,12 @@
   type Props = {
     settings: Settings
     commands: readonly Command[]
+    desktop?: Snippet | undefined
     // Replaces the link to Chrome's shortcut page, for the desktop app.
     onchangeshortcuts?: (() => void) | undefined
   }
 
-  const { settings, commands, onchangeshortcuts }: Props = $props()
+  const { settings, commands, desktop, onchangeshortcuts }: Props = $props()
 
   // The folder field and the Save As toggle hold what was typed or clicked until the permission it needs is granted or refused.
   let folder = $state('')
@@ -244,6 +246,11 @@
 </section>
 
 <Divider />
+
+{#if desktop}
+  {@render desktop()}
+  <Divider />
+{/if}
 
 <section>
   <h2 class="blend">{t('sectionHelp')}</h2>
