@@ -45,6 +45,9 @@ pub struct StepOutcome {
 struct Session {
     tree: Option<Accessibility>,
     aim: Aim<Node>,
+    active: bool,
+    // Only macOS schedules a late reaim that yields to arrow-key walks.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     walked: bool,
 }
 
@@ -54,16 +57,19 @@ impl Session {
             self.tree = Some(Accessibility::connect()?);
         }
         self.aim = Aim::default();
+        self.active = false;
+        self.walked = false;
         Ok(())
     }
 
     fn prepare(&mut self) -> bool {
+        self.active = true;
         self.walked = false;
         self.tree.as_ref().is_some_and(Accessibility::prepare)
     }
 
     fn step(&mut self, step: Step) -> StepOutcome {
-        let Some(tree) = self.tree.as_ref() else {
+        let Some(tree) = self.tree.as_ref().filter(|_| self.active) else {
             return StepOutcome::default();
         };
         tree.clear_cache();
@@ -89,14 +95,15 @@ impl Session {
     // A walk with the arrows outranks the pointer, so a late reaim leaves it be.
     #[cfg(target_os = "macos")]
     fn reaim(&mut self, point: Point) -> Option<Option<Aimed>> {
-        match self.walked {
-            true => None,
-            false => Some(self.step(Step::Point(point)).aimed),
+        match self.active && !self.walked {
+            true => Some(self.step(Step::Point(point)).aimed),
+            false => None,
         }
     }
 
     // An area or a display has no picked node, so the source is whatever shows at the frame's center.
     fn finish(&mut self, frame: Option<Frame>, window_mode: bool) -> (Source, Option<u32>) {
+        self.active = false;
         self.walked = false;
         self.tree.iter().for_each(Accessibility::clear_cache);
         let (source, window_id) = match (self.tree.as_ref(), frame) {

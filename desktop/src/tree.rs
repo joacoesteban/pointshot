@@ -62,6 +62,15 @@ impl Frame {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Bounds {
+    Visible(Frame),
+    Empty,
+    // Only macOS clips frames against scroll areas and windows today.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    Clipped,
+}
+
 pub trait Tree {
     type Node: Clone + PartialEq;
 
@@ -70,6 +79,14 @@ pub trait Tree {
     fn children(&self, node: &Self::Node) -> Vec<Self::Node>;
     fn frame(&self, node: &Self::Node) -> Option<Frame>;
     fn label(&self, node: &Self::Node) -> String;
+
+    // Distinguishes a scrolled-off node from a zero-area wrapper so the walk does not open off-screen subtrees.
+    fn bounds(&self, node: &Self::Node) -> Bounds {
+        match self.frame(node) {
+            Some(frame) if frame.rendered() => Bounds::Visible(frame),
+            _ => Bounds::Empty,
+        }
+    }
 
     // Every platform's parent() stops below the application or the desktop, so the last ancestor is the top-level window.
     fn window(&self, node: &Self::Node) -> Self::Node {
@@ -85,7 +102,7 @@ type Memo<K, V> = RefCell<Vec<(K, V)>>;
 // Remembers the tree's answers for one step, which asks after the same nodes many times over.
 pub struct Cached<'a, T: Tree> {
     tree: &'a T,
-    frames: Memo<T::Node, Option<Frame>>,
+    bounds: Memo<T::Node, Bounds>,
     parents: Memo<T::Node, Option<T::Node>>,
     children: Memo<T::Node, Vec<T::Node>>,
 }
@@ -94,7 +111,7 @@ impl<'a, T: Tree> Cached<'a, T> {
     pub fn new(tree: &'a T) -> Self {
         Self {
             tree,
-            frames: RefCell::default(),
+            bounds: RefCell::default(),
             parents: RefCell::default(),
             children: RefCell::default(),
         }
@@ -134,8 +151,15 @@ impl<T: Tree> Tree for Cached<'_, T> {
         memoized(&self.children, node, || self.tree.children(node))
     }
 
+    fn bounds(&self, node: &T::Node) -> Bounds {
+        memoized(&self.bounds, node, || self.tree.bounds(node))
+    }
+
     fn frame(&self, node: &T::Node) -> Option<Frame> {
-        memoized(&self.frames, node, || self.tree.frame(node))
+        match self.bounds(node) {
+            Bounds::Visible(frame) => Some(frame),
+            Bounds::Empty | Bounds::Clipped => None,
+        }
     }
 
     fn label(&self, node: &T::Node) -> String {
@@ -237,19 +261,19 @@ impl<N: Clone + PartialEq> Aim<N> {
 
 // A node with no area shows nothing, so the walk passes through it to its children.
 fn visible<T: Tree>(tree: &T, node: &T::Node) -> bool {
-    tree.frame(node).is_some_and(|frame| frame.rendered())
+    matches!(tree.bounds(node), Bounds::Visible(_))
 }
 
 // Nodes on the same frame look alike, as nested containers do, so the walk takes them as one step.
 fn twins<T: Tree>(tree: &T, node: &T::Node, other: &T::Node) -> bool {
-    matches!((tree.frame(node), tree.frame(other)), (Some(a), Some(b)) if a.same(&b))
+    matches!((tree.bounds(node), tree.bounds(other)), (Bounds::Visible(a), Bounds::Visible(b)) if a.same(&b))
 }
 
 fn ancestors<'a, T: Tree>(tree: &'a T, node: &T::Node) -> impl Iterator<Item = T::Node> + 'a {
     std::iter::successors(tree.parent(node), |node| tree.parent(node)).take(MAX_ANCESTORS)
 }
 
-// The nodes as the walk sees them, those with no area replaced by their children.
+// The nodes as the walk sees them: empty wrappers open into their children, clipped subtrees are dropped.
 // The budget counts the nodes opened, so a wide list of visible siblings is never cut short.
 fn rendered<T: Tree>(tree: &T, nodes: Vec<T::Node>) -> Vec<T::Node> {
     fn flatten<T: Tree>(
@@ -260,13 +284,14 @@ fn rendered<T: Tree>(tree: &T, nodes: Vec<T::Node>) -> Vec<T::Node> {
     ) -> Vec<T::Node> {
         nodes
             .into_iter()
-            .flat_map(|node| match visible(tree, &node) {
-                true => vec![node],
-                false if depth < MAX_DEPTH && *budget > 0 => {
+            .flat_map(|node| match tree.bounds(&node) {
+                Bounds::Visible(_) => vec![node],
+                Bounds::Clipped => Vec::new(),
+                Bounds::Empty if depth < MAX_DEPTH && *budget > 0 => {
                     *budget -= 1;
                     flatten(tree, tree.children(&node), depth + 1, budget)
                 }
-                false => Vec::new(),
+                Bounds::Empty => Vec::new(),
             })
             .collect()
     }
@@ -316,16 +341,15 @@ fn below<T: Tree>(tree: &T, node: &T::Node) -> Option<T::Node> {
         depth: usize,
         budget: &mut usize,
     ) -> Option<T::Node> {
-        nodes.into_iter().find_map(
-            |node| match visible(tree, &node) && !twins(tree, on, &node) {
-                true => Some(innermost(tree, node)),
-                false if depth < MAX_DEPTH && *budget > 0 => {
-                    *budget -= 1;
-                    descend(tree, on, tree.children(&node), depth + 1, budget)
-                }
-                false => None,
-            },
-        )
+        nodes.into_iter().find_map(|node| match tree.bounds(&node) {
+            Bounds::Visible(_) if !twins(tree, on, &node) => Some(innermost(tree, node)),
+            Bounds::Clipped => None,
+            _ if depth < MAX_DEPTH && *budget > 0 => {
+                *budget -= 1;
+                descend(tree, on, tree.children(&node), depth + 1, budget)
+            }
+            _ => None,
+        })
     }
     let mut budget = MAX_VISITED;
     descend(tree, node, tree.children(node), 0, &mut budget)
@@ -348,7 +372,9 @@ fn exposed<T: Tree>(tree: &T, node: &T::Node) -> T::Node {
     let mut node = node.clone();
     for _ in 0..MAX_ANCESTORS {
         match tree.parent(&node) {
-            Some(parent) if !visible(tree, &parent) && tree.parent(&parent).is_some() => {
+            Some(parent)
+                if tree.bounds(&parent) == Bounds::Empty && tree.parent(&parent).is_some() =>
+            {
                 node = parent
             }
             _ => break,
@@ -650,6 +676,11 @@ mod tests {
             self.tree.children(node)
         }
 
+        fn bounds(&self, node: &T::Node) -> Bounds {
+            self.frames.borrow_mut().push(node.clone());
+            self.tree.bounds(node)
+        }
+
         fn frame(&self, node: &T::Node) -> Option<Frame> {
             self.frames.borrow_mut().push(node.clone());
             self.tree.frame(node)
@@ -844,8 +875,8 @@ mod tests {
         assert!(Cycle.window(&0) <= 1);
     }
 
-    // 0 is the window, holding 2, scrolled off with its child 4, then 1, then 3, then 6, scrolled off.
-    // 3 holds 9, scrolled off, which holds 8.
+    // 0 is the window, holding 2 (clipped off-screen, with its child 4), then 1, then 3, then 6 (clipped off-screen).
+    // 3 holds 9 (zero-area wrapper), which holds visible 8.
     struct Scrolled;
 
     impl Tree for Scrolled {
@@ -875,13 +906,21 @@ mod tests {
             }
         }
 
-        fn frame(&self, node: &u8) -> Option<Frame> {
+        fn bounds(&self, node: &u8) -> Bounds {
             match node {
-                0 => Some(frame(0., 0., 300., 100.)),
-                1 => Some(frame(0., 0., 100., 100.)),
-                3 => Some(frame(200., 0., 100., 100.)),
-                8 => Some(frame(210., 10., 20., 20.)),
-                _ => None,
+                0 => Bounds::Visible(frame(0., 0., 300., 100.)),
+                1 => Bounds::Visible(frame(0., 0., 100., 100.)),
+                3 => Bounds::Visible(frame(200., 0., 100., 100.)),
+                8 => Bounds::Visible(frame(210., 10., 20., 20.)),
+                2 | 4 | 6 => Bounds::Clipped,
+                _ => Bounds::Empty,
+            }
+        }
+
+        fn frame(&self, node: &u8) -> Option<Frame> {
+            match self.bounds(node) {
+                Bounds::Visible(frame) => Some(frame),
+                Bounds::Empty | Bounds::Clipped => None,
             }
         }
 
@@ -891,8 +930,11 @@ mod tests {
     }
 
     #[test]
-    fn siblings_skip_nodes_scrolled_off() {
-        assert_eq!(from_in(&Scrolled, 1, Step::Next).node, Some(3));
+    fn siblings_skip_nodes_scrolled_off_without_opening_them() {
+        let counting = Counting::new(&Scrolled);
+        assert_eq!(from_in(&counting, 1, Step::Next).node, Some(3));
+        assert_eq!(Counting::<Scrolled>::count(&counting.children, &2), 0);
+        assert_eq!(Counting::<Scrolled>::count(&counting.children, &6), 0);
         assert_eq!(from_in(&Scrolled, 3, Step::Next).node, Some(3));
         assert_eq!(from_in(&Scrolled, 3, Step::Previous).node, Some(1));
         assert_eq!(from_in(&Scrolled, 1, Step::Previous).node, Some(1));
@@ -900,8 +942,10 @@ mod tests {
 
     #[test]
     fn climbing_and_descending_skip_nodes_scrolled_off() {
+        let counting = Counting::new(&Scrolled);
+        assert_eq!(from_in(&counting, 0, Step::Down).node, Some(1));
+        assert_eq!(Counting::<Scrolled>::count(&counting.children, &2), 0);
         assert_eq!(from_in(&Scrolled, 8, Step::Up).node, Some(3));
         assert_eq!(from_in(&Scrolled, 3, Step::Down).node, Some(8));
-        assert_eq!(from_in(&Scrolled, 0, Step::Down).node, Some(1));
     }
 }

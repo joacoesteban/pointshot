@@ -100,20 +100,22 @@ cannot decrypt the profile; never run these tasks unless asked.
   picks elements of any app from the platform's accessibility tree
   (`AXUIElement` on macOS, UI Automation on Windows, AT-SPI on Linux under
   X11; Wayland is not supported) through the `Tree` trait in `src/tree.rs`,
-  whose arrow-key walk mirrors `lib/picker.ts`, memoizes per-step `frame`,
+  whose arrow-key walk mirrors `lib/picker.ts`, memoizes per-step `bounds`,
   `parent` and `children` lookups in `Cached` with bounded depth and visited
-  counts, and whose `window` is the last
-  ancestor, which the overlay's Window mode frames in the extension's page
-  slot (Command+Shift). On macOS (`src/platform/macos.rs`), AX handles use a
-  150ms messaging timeout (`AXUIElementSetMessagingTimeout`), batch attribute
-  reads via `AXUIElementCopyMultipleAttributeValues`, prefer
-  `AXVisibleChildren` when non-empty, clip node frames to `AXVisibleFrame` and
-  enclosing `AXScrollArea`/`AXWindow` bounds (leaving floating menus, popovers,
-  sheets and tooltips unclipped, and returning `None` when clipped empty so
-  scrolled-off nodes are skipped), and probe Electron apps before enabling
-  `AXManualAccessibility` so already-enabled apps are never turned off on
-  `release`, pre-exposing the frontmost app on session start and scheduling a
-  delayed re-aim when a new app is exposed. The tree lives on one thread in `src/picker.rs`;
+  counts, skips clipped off-screen subtrees without opening them, and whose
+  `window` is the last ancestor, which the overlay's Window mode frames in
+  the extension's page slot (Command+Shift). On macOS
+  (`src/platform/macos.rs`), AX handles use a 150ms messaging timeout
+  (`AXUIElementSetMessagingTimeout`), batch attribute reads via
+  `AXUIElementCopyMultipleAttributeValues`, prefer `AXVisibleChildren` when
+  non-empty, clip node frames to `AXVisibleFrame` and enclosing
+  `AXScrollArea`/`AXWindow` bounds (leaving floating menus, popovers, sheets
+  and tooltips unclipped, and returning `Bounds::Clipped` when clipped empty
+  so scrolled-off subtrees are skipped), and probe Electron apps before
+  enabling `AXManualAccessibility` so already-enabled apps are never turned
+  off on `release`, pre-exposing the frontmost app on session start and
+  scheduling a delayed re-aim when a new app is exposed. The tree lives on
+  one thread in `src/picker.rs`;
   `src/stage.rs` opens a transparent overlay on each display and converts its
   CSS pixels to the platform's units. The overlays take their input without
   ever activating Pointshot, so the app the user is in, or switches to, stays

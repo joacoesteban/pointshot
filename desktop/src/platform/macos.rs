@@ -5,7 +5,7 @@ use crate::platform::Key;
 use crate::platform::macos_capture;
 use crate::shortcut::Hotkey;
 use crate::stage::{Screen, Stage};
-use crate::tree::{Frame, Point, Step, Tree};
+use crate::tree::{Bounds, Frame, Point, Step, Tree};
 use core_foundation::array::{CFArray, CFArrayRef};
 use core_foundation::base::{CFType, CFTypeRef, TCFType};
 use core_foundation::boolean::CFBoolean;
@@ -49,13 +49,19 @@ type ElementRef = *const OpaqueElement;
 declare_TCFType!(Element, ElementRef);
 impl_TCFType!(Element, ElementRef, AXUIElementGetTypeID);
 
-// AXValueType constants from HIServices' AXValue.h.
+// AXValueType and AXError constants from HIServices' AXValue.h and AXError.h.
 const CG_POINT: u32 = 1;
 const CG_SIZE: u32 = 2;
 const CG_RECT: u32 = 3;
 const SUCCESS: i32 = 0;
+const ILLEGAL_ARGUMENT: i32 = -25201;
+const CANNOT_COMPLETE: i32 = -25204;
+const ATTRIBUTE_UNSUPPORTED: i32 = -25205;
+const NOT_IMPLEMENTED: i32 = -25208;
 // Short enough that an app that stops answering, or a remote one, stalls the aim only briefly.
 const AX_TIMEOUT_SECS: f32 = 0.15;
+// Electron enables its tree on its main thread, which can exceed 150ms when busy.
+const EXPOSE_TIMEOUT_SECS: f32 = 1.0;
 const MAX_CLIP_DEPTH: usize = 64;
 // How far into a window the probe for an Electron app with no tree yet looks.
 const PROBE_NODES: usize = 24;
@@ -178,6 +184,7 @@ unsafe extern "C" {
         attribute: CFStringRef,
         value: CFTypeRef,
     ) -> i32;
+    fn AXValueGetTypeID() -> core_foundation::base::CFTypeID;
     fn AXValueGetValue(value: CFTypeRef, kind: u32, out: *mut c_void) -> bool;
     fn AXIsProcessTrusted() -> bool;
     fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> bool;
@@ -283,15 +290,30 @@ fn is_surface(role: &str) -> bool {
 }
 
 // Sets the messaging timeout for calls on the element; on the system-wide element, for every call.
+fn set_timeout_secs(element: &Element, seconds: f32) {
+    unsafe { AXUIElementSetMessagingTimeout(element.as_concrete_TypeRef(), seconds) };
+}
+
 fn set_timeout(element: &Element) {
-    unsafe { AXUIElementSetMessagingTimeout(element.as_concrete_TypeRef(), AX_TIMEOUT_SECS) };
+    set_timeout_secs(element, AX_TIMEOUT_SECS);
 }
 
 fn decode<T>(value: &CFType, kind: u32) -> Option<T> {
+    if value.type_of() != unsafe { AXValueGetTypeID() } {
+        return None;
+    }
     let mut out = MaybeUninit::<T>::uninit();
     match unsafe { AXValueGetValue(value.as_CFTypeRef(), kind, out.as_mut_ptr().cast()) } {
         true => Some(unsafe { out.assume_init() }),
         false => None,
+    }
+}
+
+// A visible frame with no area is treated as unreported, matching Clip::intersect.
+fn apply_visible(frame: Frame, visible: Option<Frame>) -> Option<Frame> {
+    match visible {
+        Some(visible) if visible.rendered() => frame.intersect(&visible),
+        _ => Some(frame),
     }
 }
 
@@ -405,7 +427,7 @@ impl Accessibility {
         match unsafe { _AXUIElementGetWindow(window.as_concrete_TypeRef(), &mut id) } {
             SUCCESS if id != 0 => Some(id),
             _ => {
-                let (pid, bounds) = (pid_of(&window)?, self.frame(&window)?);
+                let (pid, bounds) = (pid_of(&window)?, self.raw_frame(&window)?);
                 on_screen_windows()
                     .into_iter()
                     .find(|candidate| {
@@ -416,13 +438,22 @@ impl Accessibility {
         }
     }
 
+    fn raw_frame(&self, node: &Element) -> Option<Frame> {
+        let [position, size] = self.read(node, ["AXPosition", "AXSize"]);
+        rect_of(position.as_ref(), size.as_ref())
+    }
+
     // Electron builds its accessibility tree only for a client that sets this on the application, about a second after it does.
     // An app whose tree is already there is left alone, so its flag is never turned off after the pick.
     fn expose(&self, application: &Element, pid: i32, hit_node: Option<&Element>) {
-        if !self.checked.borrow_mut().insert(pid) || self.is_populated(application, hit_node) {
+        let first = self.checked.borrow_mut().insert(pid);
+        if !first || self.is_populated(application, hit_node) {
             return;
         }
-        if manual(application, CFBoolean::true_value()) == SUCCESS {
+        set_timeout_secs(application, EXPOSE_TIMEOUT_SECS);
+        let status = manual(application, CFBoolean::true_value());
+        set_timeout(application);
+        if matches!(status, SUCCESS | CANNOT_COMPLETE) {
             self.exposed.borrow_mut().insert(pid);
             self.just_exposed.set(true);
         }
@@ -462,14 +493,14 @@ impl Accessibility {
         let mut visited = 0;
         while let Some((node, depth)) = queue.pop_front() {
             if visited == PROBE_NODES {
-                break;
-            }
-            visited += 1;
-            if depth >= PROBE_DEPTH {
                 return true;
             }
+            visited += 1;
             let children = self.children(&node);
-            if depth > 0 && !children.is_empty() && self.text(&node, "AXRole") == "AXWebArea" {
+            if !children.is_empty()
+                && (depth + 1 >= PROBE_DEPTH
+                    || (depth > 0 && self.text(&node, "AXRole") == "AXWebArea"))
+            {
                 return true;
             }
             queue.extend(
@@ -567,49 +598,53 @@ impl Accessibility {
     }
 
     // Attributes the node lacks come back as AXError values, which decode as nothing, instead of failing the batch.
-    fn attributes(&self, node: &Element, names: &[&'static str]) -> Option<Vec<Option<CFType>>> {
+    fn attributes(
+        &self,
+        node: &Element,
+        names: &[&'static str],
+    ) -> Result<Vec<Option<CFType>>, i32> {
         let names = names
             .iter()
             .map(|name| CFString::from_static_string(name))
             .collect::<Vec<_>>();
         let names = CFArray::from_CFTypes(&names);
         let mut values: CFArrayRef = std::ptr::null();
-        match unsafe {
+        let status = unsafe {
             AXUIElementCopyMultipleAttributeValues(
                 node.as_concrete_TypeRef(),
                 names.as_concrete_TypeRef(),
                 0,
                 &mut values,
             )
-        } {
+        };
+        match status {
             SUCCESS if !values.is_null() => {
                 let values: CFArray = unsafe { CFArray::wrap_under_create_rule(values) };
-                Some(
-                    values
-                        .iter()
-                        .map(|value| {
-                            (!value.is_null())
-                                .then(|| unsafe { CFType::wrap_under_get_rule(*value) })
-                        })
-                        .collect(),
-                )
+                Ok(values
+                    .iter()
+                    .map(|value| {
+                        (!value.is_null()).then(|| unsafe { CFType::wrap_under_get_rule(*value) })
+                    })
+                    .collect())
             }
-            _ => None,
+            SUCCESS => Err(CANNOT_COMPLETE),
+            error => Err(error),
         }
     }
 
-    // One round trip for all the attributes, or one each for an app that cannot batch them.
+    // Falls back to single reads only when batching is unsupported, so a timeout never multiplies by N+1.
     fn read<const N: usize>(
         &self,
         node: &Element,
         names: [&'static str; N],
     ) -> [Option<CFType>; N] {
-        match self
-            .attributes(node, &names)
-            .and_then(|values| <[Option<CFType>; N]>::try_from(values).ok())
-        {
-            Some(values) => values,
-            None => names.map(|name| self.attribute(node, name)),
+        match self.attributes(node, &names) {
+            Ok(values) => <[Option<CFType>; N]>::try_from(values)
+                .unwrap_or_else(|_| names.map(|name| self.attribute(node, name))),
+            Err(NOT_IMPLEMENTED | ILLEGAL_ARGUMENT | ATTRIBUTE_UNSUPPORTED) => {
+                names.map(|name| self.attribute(node, name))
+            }
+            Err(_) => [const { None }; N],
         }
     }
 
@@ -954,7 +989,7 @@ pub fn grab(app: &AppHandle, warm_up: bool) -> tauri::Result<()> {
                     last_point = Some(point);
                     let outcome = aim_app.state::<Picker>().step(Step::Point(point)).await;
                     aim_app.state::<Stage>().show(&aim_app, outcome.aimed).ok();
-                    if outcome.reaim && reaim_at.is_none() {
+                    if outcome.reaim {
                         reaim_at = Some(Instant::now() + REAIM_DELAY);
                     }
                 }
@@ -1248,8 +1283,8 @@ impl Tree for Accessibility {
         }
     }
 
-    // The part of the node on screen, cut by its own visible frame and the scroll areas and window it sits in. None when none of it is.
-    fn frame(&self, node: &Element) -> Option<Frame> {
+    // The part of the node on screen, cut by its own visible frame and the scroll areas and window it sits in.
+    fn bounds(&self, node: &Element) -> Bounds {
         let [position, size, visible, role, parent] = self.read(
             node,
             [
@@ -1260,14 +1295,28 @@ impl Tree for Accessibility {
                 "AXParent",
             ],
         );
-        let frame = rect_of(position.as_ref(), size.as_ref()).filter(Frame::rendered)?;
-        let frame = match visible.and_then(|visible| decode::<CGRect>(&visible, CG_RECT)) {
-            Some(visible) => frame.intersect(&frame_of(visible))?,
-            None => frame,
+        let Some(frame) = rect_of(position.as_ref(), size.as_ref()).filter(Frame::rendered) else {
+            return Bounds::Empty;
+        };
+        let visible = visible
+            .and_then(|visible| decode::<CGRect>(&visible, CG_RECT))
+            .map(frame_of);
+        let Some(frame) = apply_visible(frame, visible) else {
+            return Bounds::Clipped;
         };
         match (is_surface(&text_of(role)), element_of(parent)) {
-            (false, Some(parent)) => self.clip_bounds(&parent, 0).apply(frame),
-            _ => Some(frame),
+            (false, Some(parent)) => match self.clip_bounds(&parent, 0).apply(frame) {
+                Some(clipped) => Bounds::Visible(clipped),
+                None => Bounds::Clipped,
+            },
+            _ => Bounds::Visible(frame),
+        }
+    }
+
+    fn frame(&self, node: &Element) -> Option<Frame> {
+        match self.bounds(node) {
+            Bounds::Visible(frame) => Some(frame),
+            Bounds::Empty | Bounds::Clipped => None,
         }
     }
 
@@ -1365,6 +1414,21 @@ mod tests {
         let scroll = Clip::Bounds(rect(0., 100., 400., 300.));
         assert_eq!(scroll.apply(rect(0., 20., 400., 40.)), None);
         assert_eq!(scroll.apply(rect(0., 400., 400., 40.)), None);
+    }
+
+    #[test]
+    fn visible_frame_cuts_or_skips_zero_area() {
+        let frame = rect(0., 80., 400., 40.);
+        assert_eq!(apply_visible(frame, None), Some(frame));
+        assert_eq!(
+            apply_visible(frame, Some(rect(0., 0., 0., 0.))),
+            Some(frame)
+        );
+        assert_eq!(
+            apply_visible(frame, Some(rect(0., 100., 400., 300.))),
+            Some(rect(0., 100., 400., 20.))
+        );
+        assert_eq!(apply_visible(frame, Some(rect(0., 200., 400., 300.))), None);
     }
 
     #[test]
