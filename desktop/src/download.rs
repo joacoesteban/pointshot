@@ -60,6 +60,22 @@ fn target(app: &AppHandle, filename: &str, save_as: bool) -> anyhow::Result<Opti
     }
 }
 
+// False when Save As was dismissed.
+pub fn save_bytes(
+    app: &AppHandle,
+    bytes: &[u8],
+    filename: &str,
+    save_as: bool,
+) -> anyhow::Result<bool> {
+    match target(app, filename, save_as)? {
+        Some(path) => {
+            std::fs::write(path, bytes)?;
+            Ok(true)
+        }
+        None => Ok(false),
+    }
+}
+
 // The library's full images come from the shot store, read from disk without a round trip through base64.
 fn bytes_of(app: &AppHandle, url: &str) -> anyhow::Result<Vec<u8>> {
     match crate::store::parse_protocol_url(url) {
@@ -85,14 +101,10 @@ pub async fn download(
     filename: String,
     save_as: bool,
 ) -> Result<u32, String> {
-    let saved = || -> anyhow::Result<()> {
-        let bytes = bytes_of(&app, &url)?;
-        if let Some(path) = target(&app, &filename, save_as)? {
-            std::fs::write(path, bytes)?;
-        }
-        Ok(())
-    };
-    saved().map(|()| 0).map_err(|error| format!("{error:#}"))
+    bytes_of(&app, &url)
+        .and_then(|bytes| save_bytes(&app, &bytes, &filename, save_as))
+        .map(|_| 0)
+        .map_err(|error| format!("{error:#}"))
 }
 
 #[cfg(test)]
