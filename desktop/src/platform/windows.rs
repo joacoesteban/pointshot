@@ -128,6 +128,16 @@ impl Accessibility {
 
     pub fn release(&self) {}
 
+    pub fn clear_cache(&self) {}
+
+    pub fn prepare(&self) -> bool {
+        false
+    }
+
+    pub fn take_newly_exposed(&self) -> bool {
+        false
+    }
+
     pub fn capture(
         &self,
         CaptureRequest { frame, .. }: CaptureRequest,
@@ -155,7 +165,7 @@ pub fn focus(window: &WebviewWindow) -> tauri::Result<()> {
 }
 
 // A window that never activates gets no keys, so a low-level hook hands them to the overlay.
-pub fn grab(app: &AppHandle) -> tauri::Result<()> {
+pub fn grab(app: &AppHandle, _warm_up: bool) -> tauri::Result<()> {
     app.run_on_main_thread(|| {
         HOOK.set(unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook), None, 0) }.ok());
     })

@@ -5,7 +5,7 @@ use crate::platform::Key;
 use crate::platform::macos_capture;
 use crate::shortcut::Hotkey;
 use crate::stage::{Screen, Stage};
-use crate::tree::{Frame, Point, Step, Tree};
+use crate::tree::{Bounds, Frame, Point, Step, Tree};
 use core_foundation::array::{CFArray, CFArrayRef};
 use core_foundation::base::{CFType, CFTypeRef, TCFType};
 use core_foundation::boolean::CFBoolean;
@@ -23,7 +23,7 @@ use core_graphics::event::{
 use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 use core_graphics::geometry::{CGPoint, CGRect, CGSize};
 use core_graphics::window::{
-    kCGNullWindowID, kCGWindowBounds, kCGWindowListExcludeDesktopElements,
+    kCGNullWindowID, kCGWindowBounds, kCGWindowLayer, kCGWindowListExcludeDesktopElements,
     kCGWindowListOptionOnScreenOnly, kCGWindowNumber, kCGWindowOwnerPID,
 };
 use objc2::rc::Retained;
@@ -32,7 +32,7 @@ use objc2::{MainThreadMarker, msg_send, sel};
 use objc2_app_kit::{NSApplication, NSRunningApplication, NSWindow, NSWindowCollectionBehavior};
 use serde::Serialize;
 use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::ffi::c_void;
 use std::mem::MaybeUninit;
 use std::sync::{Mutex, OnceLock, PoisonError, mpsc};
@@ -40,6 +40,7 @@ use std::time::Duration;
 use tauri::{AppHandle, Emitter, LogicalPosition, Manager, WebviewWindow};
 use tauri_plugin_global_shortcut::Code;
 use tokio::sync::watch;
+use tokio::time::Instant;
 
 #[repr(C)]
 pub struct OpaqueElement(c_void);
@@ -48,10 +49,26 @@ type ElementRef = *const OpaqueElement;
 declare_TCFType!(Element, ElementRef);
 impl_TCFType!(Element, ElementRef, AXUIElementGetTypeID);
 
-// AXValueType constants from HIServices' AXValue.h.
+// AXValueType and AXError constants from HIServices' AXValue.h and AXError.h.
 const CG_POINT: u32 = 1;
 const CG_SIZE: u32 = 2;
+const CG_RECT: u32 = 3;
 const SUCCESS: i32 = 0;
+const ILLEGAL_ARGUMENT: i32 = -25201;
+const INVALID_UI_ELEMENT: i32 = -25202;
+const CANNOT_COMPLETE: i32 = -25204;
+const ATTRIBUTE_UNSUPPORTED: i32 = -25205;
+const NOT_IMPLEMENTED: i32 = -25208;
+const NO_VALUE: i32 = -25212;
+// Short enough that an app that stops answering, or a remote one, stalls the aim only briefly.
+const AX_TIMEOUT_SECS: f32 = 0.15;
+const MAX_CLIP_DEPTH: usize = 64;
+// How far into a window the probe for an Electron app with no tree yet looks.
+const PROBE_NODES: usize = 24;
+const PROBE_DEPTH: usize = 3;
+const PROBE_CHILDREN: usize = 8;
+// About how long Electron takes to build its tree once asked, so a still pointer aims again after it.
+const REAIM_DELAY: Duration = Duration::from_millis(750);
 // The menu bar sits at kCGMainMenuWindowLevel (24), above Tauri's always-on-top level, so the overlay takes the pop-up menu level.
 const OVER_MENU_BAR: isize = 101;
 const TAPPED: [CGEventType; 10] = [
@@ -155,11 +172,19 @@ unsafe extern "C" {
         attribute: CFStringRef,
         value: *mut CFTypeRef,
     ) -> i32;
+    fn AXUIElementCopyMultipleAttributeValues(
+        element: ElementRef,
+        attributes: CFArrayRef,
+        options: u32,
+        values: *mut CFArrayRef,
+    ) -> i32;
+    fn AXUIElementSetMessagingTimeout(element: ElementRef, timeout_in_seconds: f32) -> i32;
     fn AXUIElementSetAttributeValue(
         element: ElementRef,
         attribute: CFStringRef,
         value: CFTypeRef,
     ) -> i32;
+    fn AXValueGetTypeID() -> core_foundation::base::CFTypeID;
     fn AXValueGetValue(value: CFTypeRef, kind: u32, out: *mut c_void) -> bool;
     fn AXIsProcessTrusted() -> bool;
     fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> bool;
@@ -219,7 +244,129 @@ unsafe extern "C" {
 
 pub struct Accessibility {
     pid: i32,
+    system: Element,
+    clips: RefCell<Vec<(Element, Clip)>>,
+    roles: RefCell<Vec<(Element, String)>>,
+    checked: RefCell<HashSet<i32>>,
     exposed: RefCell<HashSet<i32>>,
+    just_exposed: Cell<bool>,
+}
+
+// The area of the screen a node's content can show in, as its scroll areas and window cut it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Clip {
+    Unbounded,
+    Empty,
+    Bounds(Frame),
+}
+
+impl Clip {
+    // A rectangle with no area is taken as unreported, not as hiding everything inside it.
+    fn intersect(self, rect: Frame) -> Self {
+        match (self, rect.rendered()) {
+            (_, false) => self,
+            (Self::Unbounded, true) => Self::Bounds(rect),
+            (Self::Empty, true) => Self::Empty,
+            (Self::Bounds(bounds), true) => {
+                bounds.intersect(&rect).map_or(Self::Empty, Self::Bounds)
+            }
+        }
+    }
+
+    fn apply(self, frame: Frame) -> Option<Frame> {
+        match self {
+            Self::Unbounded => Some(frame),
+            Self::Empty => None,
+            Self::Bounds(bounds) => bounds.intersect(&frame),
+        }
+    }
+}
+
+// Surfaces that float over their owner, so their owner's window or scroll area never cuts them.
+fn is_surface(role: &str) -> bool {
+    matches!(
+        role,
+        "AXWindow" | "AXApplication" | "AXMenu" | "AXPopover" | "AXSheet" | "AXHelpTag"
+    )
+}
+
+// Containers that expose AXVisibleChildren for virtualized or scrolled content, avoiding a wasted query on every other node.
+fn supports_visible_children(role: &str) -> bool {
+    matches!(
+        role,
+        "AXTable"
+            | "AXOutline"
+            | "AXList"
+            | "AXBrowser"
+            | "AXGrid"
+            | "AXScrollArea"
+            | "AXWebArea"
+            | "AXLayoutArea"
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Probe {
+    Populated,
+    Unpopulated,
+    Unresponsive,
+}
+
+// Sets the messaging timeout for calls on the element; on the system-wide element, for every call.
+fn set_timeout(element: &Element) {
+    unsafe { AXUIElementSetMessagingTimeout(element.as_concrete_TypeRef(), AX_TIMEOUT_SECS) };
+}
+
+fn decode<T>(value: &CFType, kind: u32) -> Option<T> {
+    if value.type_of() != unsafe { AXValueGetTypeID() } {
+        return None;
+    }
+    let mut out = MaybeUninit::<T>::uninit();
+    match unsafe { AXValueGetValue(value.as_CFTypeRef(), kind, out.as_mut_ptr().cast()) } {
+        true => Some(unsafe { out.assume_init() }),
+        false => None,
+    }
+}
+
+// A visible frame with no area is treated as unreported, matching Clip::intersect.
+fn apply_visible(frame: Frame, visible: Option<Frame>) -> Option<Frame> {
+    match visible {
+        Some(visible) if visible.rendered() => frame.intersect(&visible),
+        _ => Some(frame),
+    }
+}
+
+fn text_of(value: Option<CFType>) -> String {
+    value
+        .and_then(|value| value.downcast::<CFString>())
+        .map(|value| value.to_string())
+        .unwrap_or_default()
+}
+
+fn element_of(value: Option<CFType>) -> Option<Element> {
+    value?.downcast::<Element>()
+}
+
+fn elements_of(value: Option<CFType>) -> Vec<Element> {
+    value
+        .and_then(|value| value.downcast::<CFArray>())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    (!item.is_null())
+                        .then(|| unsafe { CFType::wrap_under_get_rule(*item) })
+                        .and_then(|value| value.downcast::<Element>())
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn rect_of(position: Option<&CFType>, size: Option<&CFType>) -> Option<Frame> {
+    let origin: CGPoint = decode(position?, CG_POINT)?;
+    let extent: CGSize = decode(size?, CG_SIZE)?;
+    Some(frame_of(CGRect::new(&origin, &extent)))
 }
 
 // Lists Pointshot in the Accessibility pane, and prompts the first time.
@@ -259,10 +406,20 @@ pub fn grant(permission: Permission) {
 impl Accessibility {
     pub fn connect() -> anyhow::Result<Self> {
         match trusted() {
-            true => Ok(Self {
-                pid: std::process::id() as i32,
-                exposed: RefCell::default(),
-            }),
+            true => {
+                let system =
+                    unsafe { Element::wrap_under_create_rule(AXUIElementCreateSystemWide()) };
+                set_timeout(&system);
+                Ok(Self {
+                    pid: std::process::id() as i32,
+                    system,
+                    clips: RefCell::default(),
+                    roles: RefCell::default(),
+                    checked: RefCell::default(),
+                    exposed: RefCell::default(),
+                    just_exposed: Cell::default(),
+                })
+            }
             false => anyhow::bail!(
                 "Pointshot needs the Accessibility permission. Allow it in System Settings, Privacy & Security, Accessibility, then try again."
             ),
@@ -280,6 +437,22 @@ impl Accessibility {
             })
     }
 
+    fn at_owner(&self, point: Point) -> Option<Element> {
+        let pid = self.owner_at(point)?;
+        let application = application(pid);
+        match hit(&application, point) {
+            Ok(node) => {
+                self.expose(&application, pid, Some(&node));
+                Some(node)
+            }
+            Err(CANNOT_COMPLETE) => None,
+            Err(_) => {
+                self.expose(&application, pid, None);
+                None
+            }
+        }
+    }
+
     // The window server's ID of the node's window, which ScreenCaptureKit captures on its own, shadow and all.
     pub fn window_id(&self, node: &Element) -> Option<u32> {
         let window = self
@@ -290,7 +463,7 @@ impl Accessibility {
         match unsafe { _AXUIElementGetWindow(window.as_concrete_TypeRef(), &mut id) } {
             SUCCESS if id != 0 => Some(id),
             _ => {
-                let (pid, bounds) = (pid_of(&window)?, self.frame(&window)?);
+                let (pid, bounds) = (pid_of(&window)?, self.raw_frame(&window)?);
                 on_screen_windows()
                     .into_iter()
                     .find(|candidate| {
@@ -301,21 +474,206 @@ impl Accessibility {
         }
     }
 
+    fn raw_frame(&self, node: &Element) -> Option<Frame> {
+        let [position, size] = self.read(node, ["AXPosition", "AXSize"]);
+        rect_of(position.as_ref(), size.as_ref())
+    }
+
     // Electron builds its accessibility tree only for a client that sets this on the application, about a second after it does.
-    fn expose(&self, application: &Element, pid: i32) {
-        if self.exposed.borrow_mut().insert(pid) {
-            manual(application, CFBoolean::true_value());
+    // An app whose tree is already there is left alone; an unresponsive probe is not cached so a busy or App-Napped app can be probed again.
+    fn expose(&self, application: &Element, pid: i32, hit_node: Option<&Element>) {
+        if self.checked.borrow().contains(&pid) {
+            return;
+        }
+        match self.probe(application, hit_node) {
+            Probe::Unresponsive => {}
+            Probe::Populated => {
+                self.checked.borrow_mut().insert(pid);
+            }
+            Probe::Unpopulated => {
+                self.checked.borrow_mut().insert(pid);
+                if manual(application, CFBoolean::true_value()) == SUCCESS {
+                    self.exposed.borrow_mut().insert(pid);
+                    self.just_exposed.set(true);
+                }
+            }
         }
     }
 
-    // Electron's getter does not report the flag, so an app that had it on before the pick loses it too.
+    fn record_role(&self, node: &Element, role: &str) {
+        if role.is_empty() {
+            return;
+        }
+        let mut roles = self.roles.borrow_mut();
+        if !roles.iter().any(|(element, _)| element == node) {
+            roles.push((node.clone(), role.to_owned()));
+        }
+    }
+
+    // Before Electron builds its tree, a hit lands on its window or a bare group in it, and the window holds no more than a few empty levels.
+    fn probe(&self, application: &Element, hit_node: Option<&Element>) -> Probe {
+        let top = |role: &str| matches!(role, "AXWindow" | "AXApplication");
+        if let Some(node) = hit_node {
+            let Ok([role, parent]) = self.read_checked(node, ["AXRole", "AXParent"]) else {
+                return Probe::Unresponsive;
+            };
+            let role = text_of(role);
+            self.record_role(node, &role);
+            if role == "AXWebArea" {
+                return Probe::Populated;
+            }
+            if !top(&role)
+                && let Some(parent) = element_of(parent)
+            {
+                match self.attribute_raw(&parent, "AXRole") {
+                    Err(CANNOT_COMPLETE) => return Probe::Unresponsive,
+                    Ok(role) => {
+                        let role = text_of(Some(role));
+                        self.record_role(&parent, &role);
+                        if !top(&role) {
+                            return Probe::Populated;
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+        let Ok([manual_flag, focused, main, windows]) = self.read_checked(
+            application,
+            [
+                "AXManualAccessibility",
+                "AXFocusedWindow",
+                "AXMainWindow",
+                "AXWindows",
+            ],
+        ) else {
+            return Probe::Unresponsive;
+        };
+        if manual_flag
+            .and_then(|value| value.downcast::<CFBoolean>())
+            .is_some_and(bool::from)
+        {
+            return Probe::Populated;
+        }
+        let Some(window) = element_of(focused)
+            .or_else(|| element_of(main))
+            .or_else(|| elements_of(windows).into_iter().next())
+        else {
+            return Probe::Unpopulated;
+        };
+        self.record_role(&window, "AXWindow");
+        let mut queue = VecDeque::from([(window, 0)]);
+        let mut visited = 0;
+        while let Some((node, depth)) = queue.pop_front() {
+            if visited == PROBE_NODES {
+                return Probe::Populated;
+            }
+            visited += 1;
+            let role = match depth > 0 {
+                true => match self.attribute_raw(&node, "AXRole") {
+                    Err(CANNOT_COMPLETE) => return Probe::Unresponsive,
+                    Ok(role) => {
+                        let role = text_of(Some(role));
+                        self.record_role(&node, &role);
+                        Some(role)
+                    }
+                    Err(_) => None,
+                },
+                false => None,
+            };
+            let children = match self.children_raw(&node) {
+                Ok(children) => children,
+                Err(CANNOT_COMPLETE) => return Probe::Unresponsive,
+                Err(_) => Vec::new(),
+            };
+            if !children.is_empty()
+                && (depth + 1 >= PROBE_DEPTH || role.as_deref() == Some("AXWebArea"))
+            {
+                return Probe::Populated;
+            }
+            queue.extend(
+                children
+                    .into_iter()
+                    .take(PROBE_CHILDREN)
+                    .map(|child| (child, depth + 1)),
+            );
+        }
+        Probe::Unpopulated
+    }
+
+    // Exposes the frontmost app before the overlays open, so its tree is building while they do.
+    pub fn prepare(&self) -> bool {
+        let front = on_screen_windows().into_iter().find_map(
+            |OnScreen {
+                 pid, layer, frame, ..
+             }| {
+                (pid != self.pid && layer == 0 && frame.width > 1. && frame.height > 1.)
+                    .then_some(pid)
+            },
+        );
+        if let Some(pid) = front {
+            self.expose(&application(pid), pid, None);
+        }
+        self.take_newly_exposed()
+    }
+
+    pub fn take_newly_exposed(&self) -> bool {
+        self.just_exposed.replace(false)
+    }
+
+    pub fn clear_cache(&self) {
+        self.clips.borrow_mut().clear();
+        self.roles.borrow_mut().clear();
+    }
+
     pub fn release(&self) {
+        self.clear_cache();
+        self.checked.take();
+        self.just_exposed.set(false);
         self.exposed.take().into_iter().for_each(|pid| {
             manual(&application(pid), CFBoolean::false_value());
         });
     }
 
-    fn attribute(&self, node: &Element, name: &'static str) -> Option<CFType> {
+    // Unbounded where no scroll area or window above cuts the node's content.
+    fn clip_bounds(&self, node: &Element, depth: usize) -> Clip {
+        if depth > MAX_CLIP_DEPTH {
+            return Clip::Unbounded;
+        }
+        let known = self
+            .clips
+            .borrow()
+            .iter()
+            .find_map(|(element, clip)| (element == node).then_some(*clip));
+        if let Some(clip) = known {
+            return clip;
+        }
+        let [role, position, size, parent] =
+            self.read(node, ["AXRole", "AXPosition", "AXSize", "AXParent"]);
+        let role = text_of(role);
+        self.record_role(node, &role);
+        let raw_frame = rect_of(position.as_ref(), size.as_ref());
+        let above = |parent: Option<CFType>| {
+            element_of(parent).map_or(Clip::Unbounded, |parent| {
+                self.clip_bounds(&parent, depth + 1)
+            })
+        };
+        let clip = match role.as_str() {
+            "AXApplication" | "AXHelpTag" => Clip::Unbounded,
+            "AXWindow" | "AXMenu" | "AXPopover" | "AXSheet" => {
+                raw_frame.map_or(Clip::Unbounded, |rect| Clip::Unbounded.intersect(rect))
+            }
+            "AXScrollArea" => {
+                let above = above(parent);
+                raw_frame.map_or(above, |rect| above.intersect(rect))
+            }
+            _ => above(parent),
+        };
+        self.clips.borrow_mut().push((node.clone(), clip));
+        clip
+    }
+
+    fn attribute_raw(&self, node: &Element, name: &'static str) -> Result<CFType, i32> {
         let mut value: CFTypeRef = std::ptr::null();
         let name = CFString::from_static_string(name);
         match unsafe {
@@ -325,25 +683,116 @@ impl Accessibility {
                 &mut value,
             )
         } {
-            SUCCESS if !value.is_null() => Some(unsafe { CFType::wrap_under_create_rule(value) }),
-            _ => None,
+            SUCCESS if !value.is_null() => Ok(unsafe { CFType::wrap_under_create_rule(value) }),
+            SUCCESS => Err(NO_VALUE),
+            error => Err(error),
         }
     }
 
-    fn value<T>(&self, node: &Element, name: &'static str, kind: u32) -> Option<T> {
-        let attribute = self.attribute(node, name)?;
-        let mut out = MaybeUninit::<T>::uninit();
-        match unsafe { AXValueGetValue(attribute.as_CFTypeRef(), kind, out.as_mut_ptr().cast()) } {
-            true => Some(unsafe { out.assume_init() }),
-            false => None,
+    fn attribute(&self, node: &Element, name: &'static str) -> Option<CFType> {
+        self.attribute_raw(node, name).ok()
+    }
+
+    // Queries AXVisibleChildren only for containers that expose it (or whose role is not cached yet)
+    // so regular nodes take a single IPC while huge tables and web areas never materialize off-screen AXChildren.
+    fn children_raw(&self, node: &Element) -> Result<Vec<Element>, i32> {
+        let try_visible = self
+            .roles
+            .borrow()
+            .iter()
+            .find(|(element, _)| element == node)
+            .is_none_or(|(_, role)| supports_visible_children(role));
+        if try_visible {
+            match self.attribute_raw(node, "AXVisibleChildren") {
+                Ok(value) => {
+                    let visible = elements_of(Some(value));
+                    if !visible.is_empty() {
+                        return Ok(visible);
+                    }
+                }
+                Err(error @ (CANNOT_COMPLETE | INVALID_UI_ELEMENT)) => return Err(error),
+                Err(_) => {}
+            }
         }
+        match self.attribute_raw(node, "AXChildren") {
+            Ok(value) => Ok(elements_of(Some(value))),
+            Err(error @ (CANNOT_COMPLETE | INVALID_UI_ELEMENT)) => Err(error),
+            Err(_) => Ok(Vec::new()),
+        }
+    }
+
+    // Attributes the node lacks come back as AXError values, which decode as nothing, instead of failing the batch.
+    fn attributes(
+        &self,
+        node: &Element,
+        names: &[&'static str],
+    ) -> Result<Vec<Option<CFType>>, i32> {
+        let names = names
+            .iter()
+            .map(|name| CFString::from_static_string(name))
+            .collect::<Vec<_>>();
+        let names = CFArray::from_CFTypes(&names);
+        let mut values: CFArrayRef = std::ptr::null();
+        let status = unsafe {
+            AXUIElementCopyMultipleAttributeValues(
+                node.as_concrete_TypeRef(),
+                names.as_concrete_TypeRef(),
+                0,
+                &mut values,
+            )
+        };
+        match status {
+            SUCCESS if !values.is_null() => {
+                let values: CFArray = unsafe { CFArray::wrap_under_create_rule(values) };
+                Ok(values
+                    .iter()
+                    .map(|value| {
+                        (!value.is_null()).then(|| unsafe { CFType::wrap_under_get_rule(*value) })
+                    })
+                    .collect())
+            }
+            SUCCESS => Err(CANNOT_COMPLETE),
+            error => Err(error),
+        }
+    }
+
+    // Falls back to single reads only when batching is unsupported, so a timeout never multiplies by N+1.
+    fn read_checked<const N: usize>(
+        &self,
+        node: &Element,
+        names: [&'static str; N],
+    ) -> Result<[Option<CFType>; N], i32> {
+        match self.attributes(node, &names) {
+            Ok(values) => match <[Option<CFType>; N]>::try_from(values) {
+                Ok(values) => Ok(values),
+                Err(_) => Ok(names.map(|name| self.attribute(node, name))),
+            },
+            Err(NOT_IMPLEMENTED | ILLEGAL_ARGUMENT | ATTRIBUTE_UNSUPPORTED) => {
+                let mut out = [const { None }; N];
+                for (slot, name) in out.iter_mut().zip(names) {
+                    match self.attribute_raw(node, name) {
+                        Ok(value) => *slot = Some(value),
+                        Err(CANNOT_COMPLETE) => return Err(CANNOT_COMPLETE),
+                        Err(_) => {}
+                    }
+                }
+                Ok(out)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn read<const N: usize>(
+        &self,
+        node: &Element,
+        names: [&'static str; N],
+    ) -> [Option<CFType>; N] {
+        self.read_checked(node, names)
+            .unwrap_or([const { None }; N])
     }
 
     fn text(&self, node: &Element, name: &'static str) -> String {
-        self.attribute(node, name)
-            .and_then(|value| value.downcast::<CFString>())
-            .map(|value| value.to_string())
-            .unwrap_or_default()
+        text_of(self.attribute(node, name))
     }
 
     fn application(&self, node: &Element) -> Option<Retained<NSRunningApplication>> {
@@ -389,6 +838,7 @@ pub fn offstage_delay() -> Duration {
 struct OnScreen {
     id: u32,
     pid: i32,
+    layer: i32,
     frame: Frame,
 }
 
@@ -413,6 +863,7 @@ fn on_screen_windows() -> Vec<OnScreen> {
     let number_key = unsafe { CFString::wrap_under_get_rule(kCGWindowNumber) };
     let owner_key = unsafe { CFString::wrap_under_get_rule(kCGWindowOwnerPID) };
     let bounds_key = unsafe { CFString::wrap_under_get_rule(kCGWindowBounds) };
+    let layer_key = unsafe { CFString::wrap_under_get_rule(kCGWindowLayer) };
     windows
         .iter()
         .filter_map(|window| {
@@ -420,6 +871,7 @@ fn on_screen_windows() -> Vec<OnScreen> {
             Some(OnScreen {
                 id: u32::try_from(number(&number_key)?.to_i64()?).ok()?,
                 pid: number(&owner_key)?.to_i32()?,
+                layer: number(&layer_key)?.to_i32()?,
                 frame: frame_of(CGRect::from_dict_representation(
                     &window.find(&bounds_key)?.downcast::<CFDictionary>()?,
                 )?),
@@ -429,7 +881,9 @@ fn on_screen_windows() -> Vec<OnScreen> {
 }
 
 fn application(pid: i32) -> Element {
-    unsafe { Element::wrap_under_create_rule(AXUIElementCreateApplication(pid)) }
+    let application = unsafe { Element::wrap_under_create_rule(AXUIElementCreateApplication(pid)) };
+    set_timeout(&application);
+    application
 }
 
 fn pid_of(node: &Element) -> Option<i32> {
@@ -440,7 +894,7 @@ fn pid_of(node: &Element) -> Option<i32> {
     }
 }
 
-fn hit(scope: &Element, Point { x, y }: Point) -> Option<Element> {
+fn hit(scope: &Element, Point { x, y }: Point) -> Result<Element, i32> {
     let mut element: ElementRef = std::ptr::null();
     match unsafe {
         AXUIElementCopyElementAtPosition(
@@ -450,12 +904,13 @@ fn hit(scope: &Element, Point { x, y }: Point) -> Option<Element> {
             &mut element,
         )
     } {
-        SUCCESS if !element.is_null() => Some(unsafe { Element::wrap_under_create_rule(element) }),
-        _ => None,
+        SUCCESS if !element.is_null() => Ok(unsafe { Element::wrap_under_create_rule(element) }),
+        SUCCESS => Err(NO_VALUE),
+        error => Err(error),
     }
 }
 
-fn manual(application: &Element, value: CFBoolean) {
+fn manual(application: &Element, value: CFBoolean) -> i32 {
     let name = CFString::from_static_string("AXManualAccessibility");
     unsafe {
         AXUIElementSetAttributeValue(
@@ -463,7 +918,7 @@ fn manual(application: &Element, value: CFBoolean) {
             name.as_concrete_TypeRef(),
             value.as_CFTypeRef(),
         )
-    };
+    }
 }
 
 pub fn pixels_per_unit(scale: f64) -> f64 {
@@ -647,7 +1102,8 @@ pub fn overlay(window: &WebviewWindow) -> tauri::Result<()> {
 // The library's or the popup's Capture button leaves Pointshot active, which would show the app the user was in inactive in the capture.
 // WebKit tracks the mouse only in the key window of the active app, so the overlay takes its input from a session event tap instead, which the Accessibility permission allows.
 // Hover moves aim straight in Rust through a coalesced watch channel so they never flood the webview with evaluateJavaScript.
-pub fn grab(app: &AppHandle) -> tauri::Result<()> {
+// An app exposed by the aim, or by the warm-up before the overlays opened, builds its tree a moment later, so a still pointer aims again then.
+pub fn grab(app: &AppHandle, warm_up: bool) -> tauri::Result<()> {
     app.run_on_main_thread(|| {
         MainThreadMarker::new()
             .map(NSApplication::sharedApplication)
@@ -659,12 +1115,41 @@ pub fn grab(app: &AppHandle) -> tauri::Result<()> {
     let (drag_tx, mut drag_rx) = watch::channel::<Option<(String, Point)>>(None);
     let aim_app = app.clone();
     tauri::async_runtime::spawn(async move {
-        while aim_rx.changed().await.is_ok() {
-            let Some(point) = *aim_rx.borrow_and_update() else {
-                continue;
+        let mut reaim_at = warm_up.then(|| Instant::now() + REAIM_DELAY);
+        let mut last_point = warm_up.then(|| cursor(&aim_app)).flatten();
+        loop {
+            let changed = match reaim_at {
+                Some(deadline) => tokio::time::timeout_at(deadline, aim_rx.changed())
+                    .await
+                    .ok(),
+                None => Some(aim_rx.changed().await),
             };
-            let aimed = aim_app.state::<Picker>().step(Step::Point(point)).await;
-            aim_app.state::<Stage>().show(&aim_app, aimed).ok();
+            match changed {
+                Some(Err(_)) => break,
+                Some(Ok(())) => {
+                    let Some(point) = *aim_rx.borrow_and_update() else {
+                        continue;
+                    };
+                    last_point = Some(point);
+                    let outcome = aim_app.state::<Picker>().step(Step::Point(point)).await;
+                    aim_app.state::<Stage>().show(&aim_app, outcome.aimed).ok();
+                    if outcome.reaim {
+                        reaim_at = Some(Instant::now() + REAIM_DELAY);
+                    }
+                }
+                None => {
+                    reaim_at = None;
+                    let Some(point) = cursor(&aim_app).or(last_point) else {
+                        continue;
+                    };
+                    if let Some(outcome) = aim_app.state::<Picker>().reaim(point).await {
+                        aim_app.state::<Stage>().show(&aim_app, outcome.aimed).ok();
+                        if outcome.reaim {
+                            reaim_at = Some(Instant::now() + REAIM_DELAY);
+                        }
+                    }
+                }
+            }
         }
     });
     let drag_app = app.clone();
@@ -914,57 +1399,80 @@ impl Tree for Accessibility {
     // The system-wide hit test asks the window server, which skips click-through windows that the window list reports on top, such as a notch utility's transparent strip across the top of the display.
     // The overlays are click-through too, so the window list is only the fallback for a hit that lands on Pointshot.
     fn at(&self, point: Point) -> Option<Element> {
-        let system = unsafe { Element::wrap_under_create_rule(AXUIElementCreateSystemWide()) };
-        match hit(&system, point).and_then(|node| pid_of(&node).map(|pid| (node, pid))) {
-            Some((node, pid)) if pid != self.pid => {
-                self.expose(&application(pid), pid);
-                Some(node)
-            }
-            _ => {
-                let pid = self.owner_at(point)?;
-                let application = application(pid);
-                self.expose(&application, pid);
-                hit(&application, point)
-            }
+        match hit(&self.system, point) {
+            Ok(node) => match pid_of(&node) {
+                Some(pid) if pid != self.pid => {
+                    self.expose(&application(pid), pid, Some(&node));
+                    Some(node)
+                }
+                _ => self.at_owner(point),
+            },
+            Err(CANNOT_COMPLETE) => None,
+            Err(_) => self.at_owner(point),
         }
     }
 
     fn parent(&self, node: &Element) -> Option<Element> {
         let parent = self.attribute(node, "AXParent")?.downcast::<Element>()?;
-        match self.text(&parent, "AXRole").as_str() {
+        let role = self.text(&parent, "AXRole");
+        self.record_role(&parent, &role);
+        match role.as_str() {
             "AXApplication" => None,
             _ => Some(parent),
         }
     }
 
+    // Lists and tables report only their rows on screen there, which spares reading thousands of rows.
     fn children(&self, node: &Element) -> Vec<Element> {
-        self.attribute(node, "AXChildren")
-            .and_then(|children| children.downcast::<CFArray>())
-            .map(|children| {
-                children
-                    .iter()
-                    .map(|child| unsafe { Element::wrap_under_get_rule(*child as ElementRef) })
-                    .collect()
-            })
-            .unwrap_or_default()
+        self.children_raw(node).unwrap_or_default()
+    }
+
+    // The part of the node on screen, cut by its own visible frame and the scroll areas and window it sits in.
+    fn bounds(&self, node: &Element) -> Bounds {
+        let [position, size, visible, role, parent] = self.read(
+            node,
+            [
+                "AXPosition",
+                "AXSize",
+                "AXVisibleFrame",
+                "AXRole",
+                "AXParent",
+            ],
+        );
+        let role = text_of(role);
+        self.record_role(node, &role);
+        let Some(frame) = rect_of(position.as_ref(), size.as_ref()).filter(Frame::rendered) else {
+            return Bounds::Empty;
+        };
+        let visible = visible
+            .and_then(|visible| decode::<CGRect>(&visible, CG_RECT))
+            .map(frame_of);
+        let Some(frame) = apply_visible(frame, visible) else {
+            return Bounds::Clipped;
+        };
+        match (is_surface(&role), element_of(parent)) {
+            (false, Some(parent)) => match self.clip_bounds(&parent, 0).apply(frame) {
+                Some(clipped) => Bounds::Visible(clipped),
+                None => Bounds::Clipped,
+            },
+            _ => Bounds::Visible(frame),
+        }
     }
 
     fn frame(&self, node: &Element) -> Option<Frame> {
-        let origin: CGPoint = self.value(node, "AXPosition", CG_POINT)?;
-        let extent: CGSize = self.value(node, "AXSize", CG_SIZE)?;
-        Some(frame_of(CGRect::new(&origin, &extent)))
+        match self.bounds(node) {
+            Bounds::Visible(frame) => Some(frame),
+            Bounds::Empty | Bounds::Clipped => None,
+        }
     }
 
     fn label(&self, node: &Element) -> String {
-        [
-            self.text(node, "AXRoleDescription"),
-            self.text(node, "AXTitle"),
-            self.text(node, "AXDescription"),
-        ]
-        .into_iter()
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join(" · ")
+        self.read(node, ["AXRoleDescription", "AXTitle", "AXDescription"])
+            .into_iter()
+            .map(text_of)
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" · ")
     }
 }
 
@@ -986,6 +1494,123 @@ mod tests {
     fn non_layout_keys_pass_through() {
         assert_eq!(physical_for_layout(Code::Space), Code::Space);
         assert_eq!(logical_for_layout(Code::F5), Code::F5);
+    }
+
+    fn rect(x: f64, y: f64, width: f64, height: f64) -> Frame {
+        Frame {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn clip_narrows_to_each_rectangle() {
+        let window = rect(0., 0., 800., 600.);
+        let scroll = rect(100., 100., 400., 300.);
+        assert_eq!(Clip::Unbounded.intersect(window), Clip::Bounds(window));
+        assert_eq!(Clip::Bounds(window).intersect(scroll), Clip::Bounds(scroll));
+        assert_eq!(
+            Clip::Bounds(scroll).intersect(rect(450., 0., 200., 200.)),
+            Clip::Bounds(rect(450., 100., 50., 100.))
+        );
+        assert_eq!(
+            Clip::Bounds(scroll).intersect(rect(900., 900., 10., 10.)),
+            Clip::Empty
+        );
+        assert_eq!(Clip::Empty.intersect(window), Clip::Empty);
+    }
+
+    #[test]
+    fn clip_ignores_rectangles_with_no_area() {
+        let window = rect(0., 0., 800., 600.);
+        assert_eq!(
+            Clip::Unbounded.intersect(rect(10., 10., 0., 0.)),
+            Clip::Unbounded
+        );
+        assert_eq!(
+            Clip::Bounds(window).intersect(rect(10., 10., 0., 50.)),
+            Clip::Bounds(window)
+        );
+    }
+
+    #[test]
+    fn clip_applies_to_frames() {
+        let frame = rect(50., 50., 100., 100.);
+        assert_eq!(Clip::Unbounded.apply(frame), Some(frame));
+        assert_eq!(Clip::Empty.apply(frame), None);
+        assert_eq!(
+            Clip::Bounds(rect(0., 0., 800., 600.)).apply(frame),
+            Some(frame)
+        );
+    }
+
+    #[test]
+    fn clip_cuts_a_row_scrolled_partly_out() {
+        let scroll = Clip::Bounds(rect(0., 100., 400., 300.));
+        assert_eq!(
+            scroll.apply(rect(0., 80., 400., 40.)),
+            Some(rect(0., 100., 400., 20.))
+        );
+    }
+
+    #[test]
+    fn clip_drops_a_row_scrolled_fully_out() {
+        let scroll = Clip::Bounds(rect(0., 100., 400., 300.));
+        assert_eq!(scroll.apply(rect(0., 20., 400., 40.)), None);
+        assert_eq!(scroll.apply(rect(0., 400., 400., 40.)), None);
+    }
+
+    #[test]
+    fn visible_frame_cuts_or_skips_zero_area() {
+        let frame = rect(0., 80., 400., 40.);
+        assert_eq!(apply_visible(frame, None), Some(frame));
+        assert_eq!(
+            apply_visible(frame, Some(rect(0., 0., 0., 0.))),
+            Some(frame)
+        );
+        assert_eq!(
+            apply_visible(frame, Some(rect(0., 100., 400., 300.))),
+            Some(rect(0., 100., 400., 20.))
+        );
+        assert_eq!(apply_visible(frame, Some(rect(0., 200., 400., 300.))), None);
+    }
+
+    #[test]
+    fn visible_children_targets_virtualized_containers() {
+        for role in [
+            "AXTable",
+            "AXOutline",
+            "AXList",
+            "AXBrowser",
+            "AXGrid",
+            "AXScrollArea",
+            "AXWebArea",
+            "AXLayoutArea",
+        ] {
+            assert!(supports_visible_children(role), "{role}");
+        }
+        for role in ["AXWindow", "AXGroup", "AXButton", "AXRow", "AXToolbar", ""] {
+            assert!(!supports_visible_children(role), "{role}");
+        }
+    }
+
+    #[test]
+    fn surfaces_float_over_their_owner() {
+        for role in [
+            "AXWindow",
+            "AXApplication",
+            "AXMenu",
+            "AXPopover",
+            "AXSheet",
+            "AXHelpTag",
+        ] {
+            assert!(is_surface(role), "{role}");
+        }
+        for role in ["AXScrollArea", "AXGroup", "AXButton", "AXWebArea", ""] {
+            assert!(!is_surface(role), "{role}");
+        }
     }
 
     #[test]

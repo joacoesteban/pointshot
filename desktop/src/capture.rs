@@ -151,16 +151,7 @@ pub fn unpack_pixels(
 }
 
 pub fn intersect(a: Frame, b: Frame) -> Option<Frame> {
-    let x = a.x.max(b.x);
-    let y = a.y.max(b.y);
-    let width = (a.x + a.width).min(b.x + b.width) - x;
-    let height = (a.y + a.height).min(b.y + b.height) - y;
-    (width > 0.0 && height > 0.0).then_some(Frame {
-        x,
-        y,
-        width,
-        height,
-    })
+    a.intersect(&b)
 }
 
 fn source_rect(slice: &DisplaySlice, inter: Frame, coord_is_points: bool) -> (u32, u32, u32, u32) {

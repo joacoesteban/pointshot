@@ -1,6 +1,8 @@
 use crate::capture::{CaptureRequest, CapturedImage, DisplaySlice};
 use crate::platform::Accessibility;
-use crate::tree::{Aim, Frame, Step, Tree};
+#[cfg(target_os = "macos")]
+use crate::tree::Point;
+use crate::tree::{Aim, Cached, Frame, Step, Tree};
 use serde::Serialize;
 use std::sync::mpsc;
 use tokio::sync::oneshot;
@@ -30,10 +32,23 @@ pub struct Source {
     pub title: String,
 }
 
+// The aimed node, and whether the tree just started building for an app that hides it until asked, so the aim is worth taking again once it has.
+#[derive(Default)]
+pub struct StepOutcome {
+    pub aimed: Option<Aimed>,
+    // Only macOS builds an app's tree on demand.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub reaim: bool,
+}
+
 #[derive(Default)]
 struct Session {
     tree: Option<Accessibility>,
     aim: Aim<Node>,
+    active: bool,
+    // Only macOS schedules a late reaim that yields to arrow-key walks.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    walked: bool,
 }
 
 impl Session {
@@ -42,27 +57,55 @@ impl Session {
             self.tree = Some(Accessibility::connect()?);
         }
         self.aim = Aim::default();
+        self.active = false;
+        self.walked = false;
         Ok(())
     }
 
-    fn step(&mut self, step: Step) -> Option<Aimed> {
-        let tree = self.tree.as_ref()?;
-        self.aim = std::mem::take(&mut self.aim).step(tree, step);
-        let node = self.aim.node.as_ref()?;
+    fn prepare(&mut self) -> bool {
+        self.active = true;
+        self.walked = false;
+        self.tree.as_ref().is_some_and(Accessibility::prepare)
+    }
+
+    fn step(&mut self, step: Step) -> StepOutcome {
+        let Some(tree) = self.tree.as_ref().filter(|_| self.active) else {
+            return StepOutcome::default();
+        };
+        tree.clear_cache();
+        self.walked = !matches!(step, Step::Point(_));
+        let cached = Cached::new(tree);
+        self.aim = std::mem::take(&mut self.aim).step_in(&cached, step);
+        let reaim = tree.take_newly_exposed();
         let target = |node: &Node| {
             Some(Target {
-                frame: tree.frame(node)?,
-                label: tree.label(node),
+                frame: cached.frame(node)?,
+                label: cached.label(node),
             })
         };
-        Some(Aimed {
-            node: target(node)?,
-            window: target(&tree.window(node)),
-        })
+        let aimed = self.aim.node.as_ref().and_then(|node| {
+            Some(Aimed {
+                node: target(node)?,
+                window: target(&cached.window(node)),
+            })
+        });
+        StepOutcome { aimed, reaim }
+    }
+
+    // A walk with the arrows outranks the pointer, so a late reaim leaves it be.
+    #[cfg(target_os = "macos")]
+    fn reaim(&mut self, point: Point) -> Option<StepOutcome> {
+        match self.active && !self.walked {
+            true => Some(self.step(Step::Point(point))),
+            false => None,
+        }
     }
 
     // An area or a display has no picked node, so the source is whatever shows at the frame's center.
     fn finish(&mut self, frame: Option<Frame>, window_mode: bool) -> (Source, Option<u32>) {
+        self.active = false;
+        self.walked = false;
+        self.tree.iter().for_each(Accessibility::clear_cache);
         let (source, window_id) = match (self.tree.as_ref(), frame) {
             (Some(tree), Some(frame)) => {
                 let picked = match window_mode {
@@ -134,8 +177,17 @@ impl Picker {
         self.run(Session::connect).await
     }
 
-    pub async fn step(&self, step: Step) -> Option<Aimed> {
+    pub async fn prepare(&self) -> bool {
+        self.run(Session::prepare).await
+    }
+
+    pub async fn step(&self, step: Step) -> StepOutcome {
         self.run(move |session| session.step(step)).await
+    }
+
+    #[cfg(target_os = "macos")]
+    pub async fn reaim(&self, point: Point) -> Option<StepOutcome> {
+        self.run(move |session| session.reaim(point)).await
     }
 
     pub async fn finish(&self, frame: Option<Frame>, window_mode: bool) -> (Source, Option<u32>) {
