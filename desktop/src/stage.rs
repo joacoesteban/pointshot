@@ -332,7 +332,7 @@ impl Stage {
             freeze_nonce: freeze_nonce.map(ToOwned::to_owned),
             held,
         };
-        self.set_area_mode(mode == "area" || held.shift);
+        self.set_area_mode(!held.command && (held.shift || mode == "area"));
         *locked(&self.session_state) = Some(payload.clone());
         *locked(&self.screens) = screens.clone();
         *locked(&self.aimed) = None;

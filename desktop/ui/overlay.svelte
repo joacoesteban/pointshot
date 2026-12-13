@@ -2,7 +2,7 @@
   import { invoke } from '@tauri-apps/api/core'
   import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow'
   import { from, fromEvent, throttle } from 'rxjs'
-  import { onDestroy } from 'svelte'
+  import { onDestroy, tick } from 'svelte'
   import { match, P } from 'ts-pattern'
   import Outline from '~/components/outline.svelte'
   import SnagToast from '~/components/snag-toast.svelte'
@@ -96,7 +96,8 @@
     frozenReady = false
     frozenUrl = freezeUrlOf(freezeNonce)
     active = true
-    requestAnimationFrame(() => {
+    // Hidden webviews suspend rAF, so acknowledge after tick() once the DOM has updated.
+    void tick().then(() => {
       void invoke('overlay_ready', { id }).catch(() => undefined)
     })
   }
