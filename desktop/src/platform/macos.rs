@@ -55,6 +55,7 @@ const CG_SIZE: u32 = 2;
 const CG_RECT: u32 = 3;
 const SUCCESS: i32 = 0;
 const ILLEGAL_ARGUMENT: i32 = -25201;
+const INVALID_UI_ELEMENT: i32 = -25202;
 const CANNOT_COMPLETE: i32 = -25204;
 const ATTRIBUTE_UNSUPPORTED: i32 = -25205;
 const NOT_IMPLEMENTED: i32 = -25208;
@@ -709,14 +710,14 @@ impl Accessibility {
                         return Ok(visible);
                     }
                 }
-                Err(ATTRIBUTE_UNSUPPORTED | NOT_IMPLEMENTED | NO_VALUE) => {}
-                Err(error) => return Err(error),
+                Err(error @ (CANNOT_COMPLETE | INVALID_UI_ELEMENT)) => return Err(error),
+                Err(_) => {}
             }
         }
         match self.attribute_raw(node, "AXChildren") {
             Ok(value) => Ok(elements_of(Some(value))),
-            Err(ATTRIBUTE_UNSUPPORTED | NOT_IMPLEMENTED | NO_VALUE) => Ok(Vec::new()),
-            Err(error) => Err(error),
+            Err(error @ (CANNOT_COMPLETE | INVALID_UI_ELEMENT)) => Err(error),
+            Err(_) => Ok(Vec::new()),
         }
     }
 
