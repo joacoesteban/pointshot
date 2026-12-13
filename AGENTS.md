@@ -144,7 +144,8 @@ cannot decrypt the profile; never run these tasks unless asked.
   displays (`src/capture.rs`, shared with Windows `xcap`). When freeze-frame is
   enabled, `src/stage.rs` snapshots every display before opening the overlays,
   serves the frozen backdrops over `shot://localhost/freeze/<label>`, and crops
-  directly from the frozen buffer on pick. The
+  directly from the frozen buffer on pick (preferring direct window capture when
+  Window mode resolves a window ID, falling back to the frozen crop if it fails). The
   extension's commands work from anywhere: its four captures open the overlay
   pinned to their mode, and its popup toggle shows or hides the extension's
   popup in a window of its own (`ui/popup.svelte`, `src/popup.rs`), which fits

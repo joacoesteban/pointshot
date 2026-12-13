@@ -297,35 +297,48 @@ impl Stage {
                 picked.is_some_and(|Picked { window_mode, .. }| window_mode),
             )
             .await;
-        match (picked, frozen) {
-            (Some(Picked { scale, .. }), Some(captured)) => {
-                Ok(Some(keep(app, captured?, scale, source)?))
-            }
-            (
-                Some(Picked {
-                    frame,
-                    scale,
-                    window_mode,
-                }),
-                None,
-            ) => {
+        let Some(Picked {
+            frame,
+            scale,
+            window_mode,
+        }) = picked
+        else {
+            return Ok(None);
+        };
+        let captured = match (window_mode, window_id, frozen) {
+            (true, Some(id), fallback) => {
                 let delay = platform::offstage_delay();
                 if !delay.is_zero() {
                     tokio::time::sleep(delay).await;
                 }
-                let captured = picker
+                match (
+                    picker
+                        .capture(CaptureRequest {
+                            frame,
+                            window_id: Some(id),
+                        })
+                        .await,
+                    fallback,
+                ) {
+                    (Ok(captured), _) | (Err(_), Some(Ok(captured))) => captured,
+                    (Err(error), _) => return Err(error),
+                }
+            }
+            (_, _, Some(captured)) => captured?,
+            (_, _, None) => {
+                let delay = platform::offstage_delay();
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                picker
                     .capture(CaptureRequest {
                         frame,
-                        window_id: match window_mode {
-                            true => window_id,
-                            false => None,
-                        },
+                        window_id: None,
                     })
-                    .await?;
-                Ok(Some(keep(app, captured, scale, source)?))
+                    .await?
             }
-            (None, _) => Ok(None),
-        }
+        };
+        Ok(Some(keep(app, captured, scale, source)?))
     }
 }
 
