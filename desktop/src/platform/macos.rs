@@ -1,11 +1,13 @@
 use crate::permissions::{Permission, Permissions};
 use crate::picker::{Picker, Source};
 use crate::platform::Key;
+use crate::shortcut::Hotkey;
 use crate::stage::{Screen, Stage};
 use crate::tree::{Frame, Point, Step, Tree};
 use core_foundation::array::{CFArray, CFArrayRef};
 use core_foundation::base::{CFType, CFTypeRef, TCFType};
 use core_foundation::boolean::CFBoolean;
+use core_foundation::data::{CFData, CFDataRef};
 use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
 use core_foundation::mach_port::{CFMachPort, CFMachPortRef};
 use core_foundation::number::CFNumber;
@@ -32,9 +34,10 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashSet;
 use std::ffi::c_void;
 use std::mem::MaybeUninit;
-use std::sync::{Mutex, PoisonError, mpsc};
+use std::sync::{Mutex, OnceLock, PoisonError, mpsc};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, LogicalPosition, Manager, WebviewWindow};
+use tauri_plugin_global_shortcut::Code;
 use tokio::sync::watch;
 
 #[repr(C)]
@@ -65,6 +68,65 @@ const TAPPED: [CGEventType; 10] = [
 
 // The run loop of the session's event tap, which stopping ends the tap.
 static TAP: Mutex<Option<CFRunLoop>> = Mutex::new(None);
+static LAYOUT_APP: OnceLock<AppHandle> = OnceLock::new();
+
+// Carbon UnicodeUtilities constants (kUCKeyActionDisplay, kUCKeyTranslateNoDeadKeysMask, shiftKey >> 8)
+// and CFNotificationSuspensionBehaviorCoalesce.
+const KEY_ACTION_DISPLAY: u16 = 3;
+const NO_DEAD_KEYS: u32 = 1;
+const SHIFT_MODIFIER: u32 = 2;
+const COALESCE: isize = 2;
+
+// ANSI hardware keycodes matching global-hotkey's macOS scancode table.
+const LAYOUT_KEYS: [(Code, u16, char); 47] = [
+    (Code::KeyA, 0x00, 'a'),
+    (Code::KeyS, 0x01, 's'),
+    (Code::KeyD, 0x02, 'd'),
+    (Code::KeyF, 0x03, 'f'),
+    (Code::KeyH, 0x04, 'h'),
+    (Code::KeyG, 0x05, 'g'),
+    (Code::KeyZ, 0x06, 'z'),
+    (Code::KeyX, 0x07, 'x'),
+    (Code::KeyC, 0x08, 'c'),
+    (Code::KeyV, 0x09, 'v'),
+    (Code::KeyB, 0x0b, 'b'),
+    (Code::KeyQ, 0x0c, 'q'),
+    (Code::KeyW, 0x0d, 'w'),
+    (Code::KeyE, 0x0e, 'e'),
+    (Code::KeyR, 0x0f, 'r'),
+    (Code::KeyY, 0x10, 'y'),
+    (Code::KeyT, 0x11, 't'),
+    (Code::Digit1, 0x12, '1'),
+    (Code::Digit2, 0x13, '2'),
+    (Code::Digit3, 0x14, '3'),
+    (Code::Digit4, 0x15, '4'),
+    (Code::Digit6, 0x16, '6'),
+    (Code::Digit5, 0x17, '5'),
+    (Code::Equal, 0x18, '='),
+    (Code::Digit9, 0x19, '9'),
+    (Code::Digit7, 0x1a, '7'),
+    (Code::Minus, 0x1b, '-'),
+    (Code::Digit8, 0x1c, '8'),
+    (Code::Digit0, 0x1d, '0'),
+    (Code::BracketRight, 0x1e, ']'),
+    (Code::KeyO, 0x1f, 'o'),
+    (Code::KeyU, 0x20, 'u'),
+    (Code::BracketLeft, 0x21, '['),
+    (Code::KeyI, 0x22, 'i'),
+    (Code::KeyP, 0x23, 'p'),
+    (Code::KeyL, 0x25, 'l'),
+    (Code::KeyJ, 0x26, 'j'),
+    (Code::Quote, 0x27, '\''),
+    (Code::KeyK, 0x28, 'k'),
+    (Code::Semicolon, 0x29, ';'),
+    (Code::Backslash, 0x2a, '\\'),
+    (Code::Comma, 0x2b, ','),
+    (Code::Slash, 0x2c, '/'),
+    (Code::KeyN, 0x2d, 'n'),
+    (Code::KeyM, 0x2e, 'm'),
+    (Code::Period, 0x2f, '.'),
+    (Code::Backquote, 0x32, '`'),
+];
 
 #[derive(Clone, Serialize)]
 struct Pointer {
@@ -109,6 +171,47 @@ unsafe extern "C" {
     fn CGPreflightScreenCaptureAccess() -> bool;
     fn CGRequestScreenCaptureAccess() -> bool;
     fn CGEventTapEnable(tap: CFMachPortRef, enable: bool);
+}
+
+#[link(name = "Carbon", kind = "framework")]
+unsafe extern "C" {
+    fn TISCopyCurrentKeyboardLayoutInputSource() -> CFTypeRef;
+    fn TISCopyCurrentASCIICapableKeyboardLayoutInputSource() -> CFTypeRef;
+    fn TISGetInputSourceProperty(source: CFTypeRef, property_key: CFStringRef) -> CFTypeRef;
+    fn LMGetKbdType() -> u8;
+    fn UCKeyTranslate(
+        key_layout_ptr: *const c_void,
+        virtual_key_code: u16,
+        key_action: u16,
+        modifier_key_state: u32,
+        keyboard_type: u32,
+        key_translate_options: u32,
+        dead_key_state: *mut u32,
+        max_string_length: usize,
+        actual_string_length: *mut usize,
+        unicode_string: *mut u16,
+    ) -> i32;
+    static kTISPropertyUnicodeKeyLayoutData: CFStringRef;
+    static kTISNotifySelectedKeyboardInputSourceChanged: CFStringRef;
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFNotificationCenterGetDistributedCenter() -> *mut c_void;
+    fn CFNotificationCenterAddObserver(
+        center: *mut c_void,
+        observer: *const c_void,
+        call_back: extern "C" fn(
+            *mut c_void,
+            *mut c_void,
+            CFStringRef,
+            *const c_void,
+            CFDictionaryRef,
+        ),
+        name: CFStringRef,
+        object: *const c_void,
+        suspension_behavior: isize,
+    );
 }
 
 pub struct Accessibility {
@@ -293,6 +396,143 @@ fn manual(application: &Element, value: CFBoolean) {
 
 pub fn pixels_per_unit(scale: f64) -> f64 {
     scale
+}
+
+fn on_main<T: Send + 'static>(
+    app: &AppHandle,
+    task: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    if MainThreadMarker::new().is_some() {
+        return Some(task());
+    }
+    let (tx, rx) = mpsc::channel();
+    app.run_on_main_thread(move || {
+        tx.send(task()).ok();
+    })
+    .ok()?;
+    rx.recv().ok()
+}
+
+fn translate(layout: &[u8], keycode: u16, modifiers: u32) -> Option<char> {
+    let mut dead = 0u32;
+    let mut chars = [0u16; 4];
+    let mut len = 0usize;
+    let status = unsafe {
+        UCKeyTranslate(
+            layout.as_ptr().cast(),
+            keycode,
+            KEY_ACTION_DISPLAY,
+            modifiers,
+            u32::from(LMGetKbdType()),
+            NO_DEAD_KEYS,
+            &mut dead,
+            chars.len(),
+            &mut len,
+            chars.as_mut_ptr(),
+        )
+    };
+    match (status, len) {
+        (SUCCESS, 1) => char::from_u32(u32::from(chars[0])).map(|c| c.to_ascii_lowercase()),
+        _ => None,
+    }
+}
+
+fn with_source<T>(source: CFTypeRef, read: &impl Fn(&[u8]) -> Option<T>) -> Option<T> {
+    if source.is_null() {
+        return None;
+    }
+    let source = unsafe { CFType::wrap_under_create_rule(source) };
+    let data = unsafe {
+        TISGetInputSourceProperty(source.as_CFTypeRef(), kTISPropertyUnicodeKeyLayoutData)
+    };
+    if data.is_null() {
+        return None;
+    }
+    let data = unsafe { CFData::wrap_under_get_rule(data as CFDataRef) };
+    read(data.bytes())
+}
+
+// TIS APIs must run on the main thread; non-ASCII input sources fall back to the active ASCII-capable layout.
+fn with_layout<T>(read: impl Fn(&[u8]) -> Option<T>) -> Option<T> {
+    with_source(unsafe { TISCopyCurrentKeyboardLayoutInputSource() }, &read).or_else(|| {
+        with_source(
+            unsafe { TISCopyCurrentASCIICapableKeyboardLayoutInputSource() },
+            &read,
+        )
+    })
+}
+
+fn physical_for_layout(logical: Code) -> Code {
+    let Some(target) = LAYOUT_KEYS
+        .iter()
+        .find_map(|&(code, _, ch)| (code == logical).then_some(ch))
+    else {
+        return logical;
+    };
+    with_layout(|layout| {
+        [0, SHIFT_MODIFIER].into_iter().find_map(|modifiers| {
+            LAYOUT_KEYS.iter().find_map(|&(physical, keycode, _)| {
+                (translate(layout, keycode, modifiers) == Some(target)).then_some(physical)
+            })
+        })
+    })
+    .unwrap_or(logical)
+}
+
+fn logical_for_layout(physical: Code) -> Code {
+    let Some(keycode) = LAYOUT_KEYS
+        .iter()
+        .find_map(|&(code, kc, _)| (code == physical).then_some(kc))
+    else {
+        return physical;
+    };
+    with_layout(|layout| {
+        [0, SHIFT_MODIFIER].into_iter().find_map(|modifiers| {
+            let translated = translate(layout, keycode, modifiers)?;
+            LAYOUT_KEYS
+                .iter()
+                .find_map(|&(logical, _, ch)| (ch == translated).then_some(logical))
+        })
+    })
+    .unwrap_or(physical)
+}
+
+// Carbon's RegisterEventHotKey takes physical ANSI keycodes, so global-hotkey's Code::KeyS binds the QWERTY S position unless mapped through the active layout.
+pub fn physical_code(app: &AppHandle, logical: Code) -> Code {
+    on_main(app, move || physical_for_layout(logical)).unwrap_or(logical)
+}
+
+pub fn logical_code(app: &AppHandle, physical: Code) -> Code {
+    on_main(app, move || logical_for_layout(physical)).unwrap_or(physical)
+}
+
+extern "C" fn layout_changed(
+    _: *mut c_void,
+    _: *mut c_void,
+    _: CFStringRef,
+    _: *const c_void,
+    _: CFDictionaryRef,
+) {
+    if let Some(app) = LAYOUT_APP.get().cloned() {
+        tauri::async_runtime::spawn(async move {
+            app.state::<Hotkey>().rebind(&app);
+        });
+    }
+}
+
+pub fn watch_layout(app: &AppHandle) {
+    if LAYOUT_APP.set(app.clone()).is_ok() {
+        unsafe {
+            CFNotificationCenterAddObserver(
+                CFNotificationCenterGetDistributedCenter(),
+                (&raw const LAYOUT_APP).cast(),
+                layout_changed,
+                kTISNotifySelectedKeyboardInputSourceChanged,
+                std::ptr::null(),
+                COALESCE,
+            );
+        }
+    }
 }
 
 fn native(
@@ -653,5 +893,38 @@ impl Tree for Accessibility {
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
         .join(" · ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layout_table_is_bijective() {
+        let codes: HashSet<_> = LAYOUT_KEYS.iter().map(|&(code, _, _)| code).collect();
+        let keycodes: HashSet<_> = LAYOUT_KEYS.iter().map(|&(_, kc, _)| kc).collect();
+        let chars: HashSet<_> = LAYOUT_KEYS.iter().map(|&(_, _, ch)| ch).collect();
+        assert_eq!(codes.len(), LAYOUT_KEYS.len());
+        assert_eq!(keycodes.len(), LAYOUT_KEYS.len());
+        assert_eq!(chars.len(), LAYOUT_KEYS.len());
+    }
+
+    #[test]
+    fn non_layout_keys_pass_through() {
+        assert_eq!(physical_for_layout(Code::Space), Code::Space);
+        assert_eq!(logical_for_layout(Code::F5), Code::F5);
+    }
+
+    #[test]
+    fn active_layout_round_trips_letters() {
+        if MainThreadMarker::new().is_none() {
+            return;
+        }
+        for &(code, _, ch) in &LAYOUT_KEYS {
+            if ch.is_ascii_lowercase() {
+                assert_eq!(logical_for_layout(physical_for_layout(code)), code);
+            }
+        }
     }
 }

@@ -87,6 +87,7 @@ fn main() {
             app.state::<shortcut::Hotkey>()
                 .set(app.handle(), mode, accelerator)
                 .ok();
+            platform::watch_layout(app.handle());
             Ok(())
         })
         .on_window_event(|window, event| match (window.label(), event) {
@@ -112,6 +113,7 @@ fn main() {
             permissions::permissions,
             permissions::grant,
             shortcut::set_shortcut,
+            shortcut::resolve_shortcut,
             shortcut::pause_shortcut,
             quit,
             tray_supported

@@ -9,7 +9,8 @@ mod windows;
 pub use linux::{Accessibility, focus, tray_supported, ungrab};
 #[cfg(target_os = "macos")]
 pub use macos::{
-    Accessibility, cursor, grab, grant, overlay, permissions, pixels_per_unit, place, ungrab,
+    Accessibility, cursor, grab, grant, logical_code, overlay, permissions, physical_code,
+    pixels_per_unit, place, ungrab, watch_layout,
 };
 #[cfg(target_os = "windows")]
 pub use windows::{Accessibility, focus, grab, overlay, ungrab};
@@ -41,6 +42,25 @@ pub fn tray_supported() -> bool {
 pub fn pixels_per_unit(_: f64) -> f64 {
     1.
 }
+
+#[cfg(not(target_os = "macos"))]
+pub fn physical_code(
+    _: &tauri::AppHandle,
+    code: tauri_plugin_global_shortcut::Code,
+) -> tauri_plugin_global_shortcut::Code {
+    code
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn logical_code(
+    _: &tauri::AppHandle,
+    code: tauri_plugin_global_shortcut::Code,
+) -> tauri_plugin_global_shortcut::Code {
+    code
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn watch_layout(_: &tauri::AppHandle) {}
 
 #[cfg(not(target_os = "macos"))]
 pub fn place(window: &tauri::WebviewWindow, screen: &crate::stage::Screen) -> tauri::Result<()> {

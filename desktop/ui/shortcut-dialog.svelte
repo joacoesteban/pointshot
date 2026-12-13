@@ -1,4 +1,5 @@
 <script lang="ts">
+  import type { ResultAsync } from 'neverthrow'
   import { distinctUntilChanged, fromEvent, map, merge, startWith } from 'rxjs'
   import toast from 'svelte-french-toast'
   import { match, P } from 'ts-pattern'
@@ -16,16 +17,14 @@
   let shortcuts = $state(Shortcut.all())
   let recording = $state<Action | null>(null)
 
-  const save = (action: Action, accelerator: string) => {
-    void Shortcut.save(action, accelerator)
-      .andThen(tray)
-      .match(
-        () => {
-          shortcuts = Shortcut.all()
-          recording = null
-        },
-        () => toast.error(say('shortcutNotSet')),
-      )
+  const commit = (saving: ResultAsync<void, string>) => {
+    void saving.andThen(tray).match(
+      () => {
+        shortcuts = Shortcut.all()
+        recording = null
+      },
+      () => toast.error(say('shortcutNotSet')),
+    )
   }
 
   $effect(() => {
@@ -46,7 +45,7 @@
             { recording: P.string, accelerator: P.string },
             ({ recording, accelerator }) => {
               event.preventDefault()
-              save(recording, accelerator)
+              commit(Shortcut.record(recording, accelerator))
             },
           )
           .otherwise(() => undefined)
@@ -84,7 +83,7 @@
           size="sm"
           disabled={shortcuts[action] === ''}
           onclick={() => {
-            save(action, '')
+            commit(Shortcut.save(action, ''))
           }} />
       </li>
     {/each}

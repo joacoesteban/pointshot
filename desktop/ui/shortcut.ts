@@ -103,6 +103,16 @@ export class Shortcut {
       .otherwise(({ held, code }) => [...held, code].join('+'))
   }
 
+  static record(
+    action: Action,
+    accelerator: string,
+  ): ResultAsync<void, string> {
+    return ResultAsync.fromPromise(
+      invoke<string>('resolve_shortcut', { accelerator }),
+      String,
+    ).andThen((resolved) => Shortcut.save(action, resolved))
+  }
+
   static save(action: Action, accelerator: string): ResultAsync<void, string> {
     return ResultAsync.fromPromise(
       invoke('set_shortcut', { action, accelerator }),
