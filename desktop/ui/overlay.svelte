@@ -31,11 +31,24 @@
 
   const MODES: readonly SnagMode[] = ['element', 'area', 'visible', 'page']
 
+  const overlay = getCurrentWebviewWindow()
+  const params = new URLSearchParams(location.search)
+  const freezeNonce = params.get('freeze')
+  const frozenUrl = match(freezeNonce)
+    .with(P.string.minLength(1), (nonce) => {
+      const origin = match(navigator.userAgent.includes('Windows'))
+        .with(true, () => 'http://shot.localhost')
+        .with(false, () => 'shot://localhost')
+        .exhaustive()
+      return `${origin}/freeze/${encodeURIComponent(overlay.label)}?v=${encodeURIComponent(nonce)}`
+    })
+    .otherwise(() => null)
+
   let aimed = $state.raw<Aimed | null>(null)
   let held = $state.raw<Held>(Chord.released)
   // A shortcut or tray item for one of the extension's other commands opens the overlay pinned to its mode.
   let pinned = $state<SnagMode>(
-    match(new URLSearchParams(location.search).get('mode'))
+    match(params.get('mode'))
       .with('area', 'visible', 'page', (mode) => mode)
       .otherwise(() => 'element'),
   )
@@ -83,6 +96,7 @@
   const send = ({ left, top, width, height }: Area) => {
     void invoke('pick', {
       frame: { x: left, y: top, width, height },
+      mode,
     })
   }
 
@@ -123,8 +137,6 @@
   }
 
   // Each overlay is sent its own copy of these events, converted to its display, and the global listen would also receive the other overlays' copies.
-  const overlay = getCurrentWebviewWindow()
-
   void overlay.listen<Aimed | null>('aim', ({ payload }) => {
     aimed = payload
   })
@@ -210,6 +222,9 @@
   }} />
 
 <div use:themeController>
+  {#if frozenUrl}
+    <img class="frozen" src={frozenUrl} alt="" draggable="false" />
+  {/if}
   <!-- The window takes the keys, so the stage needs only the click. -->
   <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
   <div class="stage" onclick={pick}></div>
@@ -242,6 +257,16 @@
   :global(.bg-blur\:soft) {
     backdrop-filter: none !important;
     -webkit-backdrop-filter: none !important;
+  }
+
+  .frozen {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: fill;
+    pointer-events: none;
+    user-select: none;
   }
 
   /* macOS and Windows pass clicks through fully transparent pixels, so the stage keeps a faint shade to take them. */

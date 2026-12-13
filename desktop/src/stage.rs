@@ -1,3 +1,5 @@
+use crate::capture::{self, CaptureRequest, CapturedImage, FreezeBuffer};
+use crate::clipboard;
 use crate::config::Config;
 use crate::i18n;
 use crate::picker::{Aimed, Picker, Source, Target};
@@ -6,22 +8,16 @@ use crate::popup::POPUP;
 use crate::store::{NewShotMeta, ShotStore};
 use crate::tree::{Frame, Point, Step};
 use crate::window::{self, Pending};
-use image::RgbaImage;
 use serde::Deserialize;
 use std::collections::HashMap;
-use std::io::Cursor;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tauri::image::Image;
 use tauri::{
     AppHandle, Emitter, Manager, Monitor, PhysicalPosition, PhysicalSize, State, WebviewUrl,
     WebviewWindow, WebviewWindowBuilder,
 };
-use tauri_plugin_clipboard_manager::ClipboardExt;
 use tokio::sync::oneshot;
 
-// Long enough for the window server to take the overlays off screen before the capture.
-const OFFSTAGE: Duration = Duration::from_millis(200);
 pub const MAIN: &str = "main";
 const TOAST_PREFIX: &str = "toast-";
 // Room for the extension's toast at the bottom of a display, in points, and how long it stays: the toast's own two seconds and its exit.
@@ -77,6 +73,19 @@ impl Screen {
         .then_some(client)
     }
 
+    fn native_frame(&self) -> Frame {
+        let tauri::LogicalSize { width, height } = self.size.to_logical::<f64>(self.scale);
+        self.reframe(
+            Frame {
+                x: 0.,
+                y: 0.,
+                width,
+                height,
+            },
+            |point| self.native(point),
+        )
+    }
+
     fn reframe(&self, frame: Frame, convert: impl Fn(Point) -> Point) -> Frame {
         let Point { x, y } = convert(Point {
             x: frame.x,
@@ -110,6 +119,7 @@ pub enum Density {
 struct Picked {
     frame: Frame,
     scale: f64,
+    window_mode: bool,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -143,35 +153,36 @@ impl Stage {
             .ok_or_else(|| format!("{label} is not an overlay"))
     }
 
-    fn open(&self, app: &AppHandle, home: Option<Screen>, mode: &str) -> tauri::Result<()> {
-        let screens: HashMap<String, Screen> = app
-            .available_monitors()?
-            .iter()
-            .enumerate()
-            .map(|(index, monitor)| (format!("overlay-{index}"), Screen::of(monitor)))
-            .collect();
+    fn open(
+        &self,
+        app: &AppHandle,
+        screens: HashMap<String, Screen>,
+        home: Option<Screen>,
+        mode: &str,
+        freeze_nonce: Option<&str>,
+    ) -> tauri::Result<()> {
         *locked(&self.screens) = screens.clone();
         *locked(&self.aimed) = None;
         platform::grab(app)?;
         let overlays = screens
             .iter()
             .map(|(label, screen)| {
-                let window = WebviewWindowBuilder::new(
-                    app,
-                    label,
-                    WebviewUrl::App(format!("overlay.html?mode={mode}").into()),
-                )
-                .title("Pointshot")
-                .transparent(true)
-                .decorations(false)
-                .shadow(false)
-                .always_on_top(true)
-                .visible_on_all_workspaces(true)
-                .skip_taskbar(true)
-                .resizable(false)
-                .focused(false)
-                .visible(false)
-                .build()?;
+                let url = match freeze_nonce {
+                    Some(nonce) => format!("overlay.html?mode={mode}&freeze={nonce}"),
+                    None => format!("overlay.html?mode={mode}"),
+                };
+                let window = WebviewWindowBuilder::new(app, label, WebviewUrl::App(url.into()))
+                    .title("Pointshot")
+                    .transparent(true)
+                    .decorations(false)
+                    .shadow(false)
+                    .always_on_top(true)
+                    .visible_on_all_workspaces(true)
+                    .skip_taskbar(true)
+                    .resizable(false)
+                    .focused(false)
+                    .visible(false)
+                    .build()?;
                 platform::overlay(&window)?;
                 platform::place(&window, screen)?;
                 window.show()?;
@@ -195,6 +206,7 @@ impl Stage {
 
     fn close(&self, app: &AppHandle) {
         platform::ungrab(app).ok();
+        app.state::<FreezeBuffer>().clear();
         *locked(&self.aimed) = None;
         locked(&self.screens).drain().for_each(|(label, _)| {
             app.get_webview_window(&label)
@@ -243,23 +255,82 @@ impl Stage {
         app: &AppHandle,
         picker: &Picker,
         mode: &str,
+        hid_window: bool,
     ) -> anyhow::Result<Option<String>> {
         picker.connect().await?;
+        let screens: HashMap<String, Screen> = app
+            .available_monitors()?
+            .iter()
+            .enumerate()
+            .map(|(index, monitor)| (format!("overlay-{index}"), Screen::of(monitor)))
+            .collect();
+        let freeze_nonce = match app.state::<Config>().freeze_frame() {
+            true => {
+                if hid_window {
+                    let delay = platform::offstage_delay();
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                }
+                let slices = picker.capture_displays().await?;
+                let coord_is_points = cfg!(target_os = "macos");
+                let mut backdrops = HashMap::with_capacity(screens.len());
+                for (label, screen) in &screens {
+                    if let Ok(cropped) =
+                        capture::composite_slices(screen.native_frame(), &slices, coord_is_points)
+                        && let Ok(png) =
+                            capture::encode_fast_png(&cropped.image, cropped.icc_profile.as_deref())
+                    {
+                        backdrops.insert(label.clone(), png);
+                    }
+                }
+                app.state::<FreezeBuffer>()
+                    .set(slices, backdrops, coord_is_points);
+                Some(uuid::Uuid::new_v4().to_string())
+            }
+            false => None,
+        };
         let (ending, ended) = oneshot::channel();
         *locked(&self.ending) = Some(ending);
-        self.open(app, home(app), mode)?;
+        self.open(app, screens, home(app), mode, freeze_nonce.as_deref())?;
         let picked = ended.await.ok().flatten();
+        let frozen =
+            picked.and_then(|Picked { frame, .. }| app.state::<FreezeBuffer>().crop(frame));
         self.close(app);
-        let source = picker
-            .finish(picked.map(|Picked { frame, .. }| frame))
+        let (source, window_id) = picker
+            .finish(
+                picked.map(|Picked { frame, .. }| frame),
+                picked.is_some_and(|Picked { window_mode, .. }| window_mode),
+            )
             .await;
-        match picked {
-            Some(Picked { frame, scale }) => {
-                tokio::time::sleep(OFFSTAGE).await;
-                let image = picker.capture(frame).await?;
-                Ok(Some(keep(app, image, scale, source)?))
+        match (picked, frozen) {
+            (Some(Picked { scale, .. }), Some(captured)) => {
+                Ok(Some(keep(app, captured?, scale, source)?))
             }
-            None => Ok(None),
+            (
+                Some(Picked {
+                    frame,
+                    scale,
+                    window_mode,
+                }),
+                None,
+            ) => {
+                let delay = platform::offstage_delay();
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                let captured = picker
+                    .capture(CaptureRequest {
+                        frame,
+                        window_id: match window_mode {
+                            true => window_id,
+                            false => None,
+                        },
+                    })
+                    .await?;
+                Ok(Some(keep(app, captured, scale, source)?))
+            }
+            (None, _) => Ok(None),
         }
     }
 }
@@ -304,21 +375,31 @@ fn now_millis() -> i64 {
 }
 
 // The library sizes a capture in points, the desktop's CSS pixels.
-fn keep(app: &AppHandle, image: RgbaImage, scale: f64, source: Source) -> anyhow::Result<String> {
+fn keep(
+    app: &AppHandle,
+    captured: CapturedImage,
+    fallback_scale: f64,
+    source: Source,
+) -> anyhow::Result<String> {
     let config = app.state::<Config>();
+    let scale = captured.scale.unwrap_or(fallback_scale).max(1.);
     let points = |pixels: u32| (f64::from(pixels) / scale).round().max(1.) as u32;
-    let (width, height) = image.dimensions();
+    let (width, height) = captured.image.dimensions();
     let (width, height) = (points(width), points(height));
-    let image = match config.density() {
-        Density::Device => image,
-        Density::Css => {
-            image::imageops::resize(&image, width, height, image::imageops::FilterType::Lanczos3)
-        }
+    let (image, effective_scale) = match config.density() {
+        Density::Device => (captured.image, scale),
+        Density::Css => (
+            image::imageops::resize(
+                &captured.image,
+                width,
+                height,
+                image::imageops::FilterType::Lanczos3,
+            ),
+            1.0,
+        ),
     };
-    app.clipboard()
-        .write_image(&Image::new(image.as_raw(), image.width(), image.height()))?;
-    let mut png = Vec::new();
-    image.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)?;
+    let png = capture::encode_png(&image, effective_scale, captured.icc_profile.as_deref())?;
+    clipboard::write_png(app, &png).map_err(|error| anyhow::anyhow!(error))?;
     let app_name = match source.app.as_str() {
         "" => i18n::message("screen"),
         name => name.to_string(),
@@ -421,13 +502,15 @@ pub async fn start(app: AppHandle, mode: String) {
     popup.iter().for_each(|popup| {
         popup.hide().ok();
     });
-    let captured = stage.session(&app, &picker, &mode).await;
+    let captured = stage
+        .session(&app, &picker, &mode, shown || popup.is_some())
+        .await;
     popup.iter().for_each(|popup| {
         popup.show().ok();
     });
     if captured.is_err() {
         stage.close(&app);
-        picker.finish(None).await;
+        picker.finish(None, false).await;
     }
     match (shown, captured) {
         (false, Ok(Some(id))) => {
@@ -500,11 +583,17 @@ pub async fn walk(
 }
 
 #[tauri::command]
-pub fn pick(window: WebviewWindow, stage: State<'_, Stage>, frame: Frame) -> Result<(), String> {
+pub fn pick(
+    window: WebviewWindow,
+    stage: State<'_, Stage>,
+    frame: Frame,
+    mode: Option<String>,
+) -> Result<(), String> {
     let screen = stage.screen(window.label())?;
     stage.end(Some(Picked {
         frame: screen.reframe(frame, |point| screen.native(point)),
         scale: screen.scale,
+        window_mode: mode.as_deref() == Some("page"),
     }));
     Ok(())
 }

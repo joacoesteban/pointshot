@@ -114,5 +114,11 @@
   },
   "showInDockHelp": {
     "message": "Mantiene Pointshot en el Dock incluso cuando la biblioteca está cerrada."
+  },
+  "freezeFrame": {
+    "message": "Congelar pantalla al capturar"
+  },
+  "freezeFrameHelp": {
+    "message": "Captura una imagen fija al empezar para que menús, tooltips y animaciones queden congelados."
   }
 }

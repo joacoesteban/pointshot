@@ -114,5 +114,11 @@
   },
   "showInDockHelp": {
     "message": "Keep Pointshot in the Dock even when the library window is closed."
+  },
+  "freezeFrame": {
+    "message": "Freeze screen on capture"
+  },
+  "freezeFrameHelp": {
+    "message": "Capture a still frame when picking starts so menus, tooltips, and animations stay frozen."
   }
 }

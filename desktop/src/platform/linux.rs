@@ -1,3 +1,4 @@
+use crate::capture::{CaptureRequest, CapturedImage, DisplaySlice};
 use crate::picker::Source;
 use crate::tree::{Frame, Point, Tree};
 use anyhow::Context as _;
@@ -8,7 +9,9 @@ use image::RgbaImage;
 use serde::de::DeserializeOwned;
 use tauri::{AppHandle, Webview, WebviewWindow};
 use x11rb::connection::Connection as _;
-use x11rb::protocol::xproto::{Atom, AtomEnum, ConnectionExt as _, ImageFormat, MapState, Window};
+use x11rb::protocol::xproto::{
+    Atom, AtomEnum, ConnectionExt as _, ImageFormat, MapState, Screen, Window,
+};
 use x11rb::rust_connection::RustConnection;
 use zbus::blocking::Connection;
 use zbus::zvariant::{DynamicType, OwnedObjectPath, OwnedValue};
@@ -212,14 +215,49 @@ impl Accessibility {
 
     pub fn release(&self) {}
 
-    pub fn capture(&self, frame: Frame) -> anyhow::Result<RgbaImage> {
-        let root = self
-            .x11
+    fn screen(&self) -> anyhow::Result<&Screen> {
+        self.x11
             .setup()
             .roots
             .iter()
             .find(|screen| screen.root == self.root)
-            .context("the X server lost its root window")?;
+            .context("the X server lost its root window")
+    }
+
+    // The root window spans every monitor, in the physical pixels the frames are in.
+    pub fn capture(
+        &self,
+        CaptureRequest { frame, .. }: CaptureRequest,
+    ) -> anyhow::Result<CapturedImage> {
+        Ok(CapturedImage {
+            image: self.grab(frame)?,
+            scale: None,
+            icc_profile: None,
+        })
+    }
+
+    pub fn capture_displays(&self) -> anyhow::Result<Vec<DisplaySlice>> {
+        let root = self.screen()?;
+        let frame = Frame {
+            x: 0.,
+            y: 0.,
+            width: root.width_in_pixels.into(),
+            height: root.height_in_pixels.into(),
+        };
+        Ok(vec![DisplaySlice {
+            frame,
+            scale: 0.,
+            image: self.grab(frame)?,
+            icc_profile: None,
+        }])
+    }
+
+    pub fn window_id(&self, _: &Node) -> Option<u32> {
+        None
+    }
+
+    fn grab(&self, frame: Frame) -> anyhow::Result<RgbaImage> {
+        let root = self.screen()?;
         let [x, y, width, height] =
             [frame.x, frame.y, frame.width, frame.height].map(|value| value.round() as i32);
         let (left, top) = (x.max(0), y.max(0));
