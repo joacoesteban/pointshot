@@ -1,4 +1,10 @@
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
+
+// Bounds on the walk, so a cyclic or pathologically deep tree cannot hang the picker or overflow its stack.
+const MAX_DEPTH: usize = 32;
+const MAX_VISITED: usize = 256;
+const MAX_ANCESTORS: usize = 128;
 
 // In the platform's screen units, from the top-left corner of the main display: points on macOS, physical pixels elsewhere.
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
@@ -27,8 +33,24 @@ impl Frame {
         }
     }
 
-    fn rendered(&self) -> bool {
+    pub fn rendered(&self) -> bool {
         self.width > 0. && self.height > 0.
+    }
+
+    pub fn intersect(&self, other: &Self) -> Option<Self> {
+        if !self.rendered() || !other.rendered() {
+            return None;
+        }
+        let x = self.x.max(other.x);
+        let y = self.y.max(other.y);
+        let width = (self.x + self.width).min(other.x + other.width) - x;
+        let height = (self.y + self.height).min(other.y + other.height) - y;
+        (width > 0. && height > 0.).then_some(Frame {
+            x,
+            y,
+            width,
+            height,
+        })
     }
 
     // Rounded to whole units, so frames that differ by a fraction count as one.
@@ -52,8 +74,72 @@ pub trait Tree {
     // Every platform's parent() stops below the application or the desktop, so the last ancestor is the top-level window.
     fn window(&self, node: &Self::Node) -> Self::Node {
         std::iter::successors(Some(node.clone()), |node| self.parent(node))
+            .take(MAX_ANCESTORS + 1)
             .last()
             .unwrap_or_else(|| node.clone())
+    }
+}
+
+type Memo<K, V> = RefCell<Vec<(K, V)>>;
+
+// Remembers the tree's answers for one step, which asks after the same nodes many times over.
+pub struct Cached<'a, T: Tree> {
+    tree: &'a T,
+    frames: Memo<T::Node, Option<Frame>>,
+    parents: Memo<T::Node, Option<T::Node>>,
+    children: Memo<T::Node, Vec<T::Node>>,
+}
+
+impl<'a, T: Tree> Cached<'a, T> {
+    pub fn new(tree: &'a T) -> Self {
+        Self {
+            tree,
+            frames: RefCell::default(),
+            parents: RefCell::default(),
+            children: RefCell::default(),
+        }
+    }
+}
+
+// The borrow ends before fetch runs, since a platform's answer may ask the cache again.
+fn memoized<K: Clone + PartialEq, V: Clone>(
+    memo: &Memo<K, V>,
+    key: &K,
+    fetch: impl FnOnce() -> V,
+) -> V {
+    let hit = memo
+        .borrow()
+        .iter()
+        .find(|(known, _)| known == key)
+        .map(|(_, value)| value.clone());
+    hit.unwrap_or_else(|| {
+        let value = fetch();
+        memo.borrow_mut().push((key.clone(), value.clone()));
+        value
+    })
+}
+
+impl<T: Tree> Tree for Cached<'_, T> {
+    type Node = T::Node;
+
+    fn at(&self, point: Point) -> Option<T::Node> {
+        self.tree.at(point)
+    }
+
+    fn parent(&self, node: &T::Node) -> Option<T::Node> {
+        memoized(&self.parents, node, || self.tree.parent(node))
+    }
+
+    fn children(&self, node: &T::Node) -> Vec<T::Node> {
+        memoized(&self.children, node, || self.tree.children(node))
+    }
+
+    fn frame(&self, node: &T::Node) -> Option<Frame> {
+        memoized(&self.frames, node, || self.tree.frame(node))
+    }
+
+    fn label(&self, node: &T::Node) -> String {
+        self.tree.label(node)
     }
 }
 
@@ -82,7 +168,12 @@ pub enum Step {
 }
 
 impl<N: Clone + PartialEq> Aim<N> {
+    #[cfg(test)]
     pub fn step<T: Tree<Node = N>>(self, tree: &T, step: Step) -> Self {
+        self.step_in(&Cached::new(tree), step)
+    }
+
+    pub fn step_in<T: Tree<Node = N>>(self, tree: &Cached<'_, T>, step: Step) -> Self {
         match (self, step) {
             (_, Step::Point(point)) => Self {
                 node: tree.at(point),
@@ -154,20 +245,38 @@ fn twins<T: Tree>(tree: &T, node: &T::Node, other: &T::Node) -> bool {
     matches!((tree.frame(node), tree.frame(other)), (Some(a), Some(b)) if a.same(&b))
 }
 
+fn ancestors<'a, T: Tree>(tree: &'a T, node: &T::Node) -> impl Iterator<Item = T::Node> + 'a {
+    std::iter::successors(tree.parent(node), |node| tree.parent(node)).take(MAX_ANCESTORS)
+}
+
 // The nodes as the walk sees them, those with no area replaced by their children.
+// The budget counts the nodes opened, so a wide list of visible siblings is never cut short.
 fn rendered<T: Tree>(tree: &T, nodes: Vec<T::Node>) -> Vec<T::Node> {
-    nodes
-        .into_iter()
-        .flat_map(|node| match visible(tree, &node) {
-            true => vec![node],
-            false => rendered(tree, tree.children(&node)),
-        })
-        .collect()
+    fn flatten<T: Tree>(
+        tree: &T,
+        nodes: Vec<T::Node>,
+        depth: usize,
+        budget: &mut usize,
+    ) -> Vec<T::Node> {
+        nodes
+            .into_iter()
+            .flat_map(|node| match visible(tree, &node) {
+                true => vec![node],
+                false if depth < MAX_DEPTH && *budget > 0 => {
+                    *budget -= 1;
+                    flatten(tree, tree.children(&node), depth + 1, budget)
+                }
+                false => Vec::new(),
+            })
+            .collect()
+    }
+    let mut budget = MAX_VISITED;
+    flatten(tree, nodes, 0, &mut budget)
 }
 
 // Above the node, past the ancestors on its frame, then up through those on the frame it lands on.
 fn above<T: Tree>(tree: &T, node: &T::Node) -> Option<T::Node> {
-    let mut ancestors = std::iter::successors(tree.parent(node), |node| tree.parent(node))
+    let mut ancestors = ancestors(tree, node)
         .filter(|ancestor| visible(tree, ancestor))
         .skip_while(|ancestor| twins(tree, node, ancestor));
     let parent = ancestors.next()?;
@@ -188,43 +297,64 @@ fn nested_in<T: Tree>(tree: &T, node: &T::Node) -> Option<T::Node> {
 }
 
 fn innermost<T: Tree>(tree: &T, node: T::Node) -> T::Node {
-    match nested_in(tree, &node) {
-        Some(child) => innermost(tree, child),
-        None => node,
+    let mut node = node;
+    for _ in 0..MAX_DEPTH {
+        match nested_in(tree, &node) {
+            Some(child) => node = child,
+            None => break,
+        }
     }
+    node
 }
 
 // The first descendant off the node's frame, past the wrappers and overlays on it, then in as far as its frame goes.
 fn below<T: Tree>(tree: &T, node: &T::Node) -> Option<T::Node> {
-    fn descend<T: Tree>(tree: &T, on: &T::Node, nodes: Vec<T::Node>) -> Option<T::Node> {
+    fn descend<T: Tree>(
+        tree: &T,
+        on: &T::Node,
+        nodes: Vec<T::Node>,
+        depth: usize,
+        budget: &mut usize,
+    ) -> Option<T::Node> {
         nodes.into_iter().find_map(
             |node| match visible(tree, &node) && !twins(tree, on, &node) {
                 true => Some(innermost(tree, node)),
-                false => descend(tree, on, tree.children(&node)),
+                false if depth < MAX_DEPTH && *budget > 0 => {
+                    *budget -= 1;
+                    descend(tree, on, tree.children(&node), depth + 1, budget)
+                }
+                false => None,
             },
         )
     }
-    descend(tree, node, tree.children(node))
+    let mut budget = MAX_VISITED;
+    descend(tree, node, tree.children(node), 0, &mut budget)
 }
 
 // The outermost of the wrappers around the node.
 fn wrapper<T: Tree>(tree: &T, node: &T::Node) -> T::Node {
-    let parent = std::iter::successors(tree.parent(node), |node| tree.parent(node))
-        .find(|ancestor| visible(tree, ancestor));
-    match parent {
-        Some(parent) if nested_in(tree, &parent).as_ref() == Some(node) => wrapper(tree, &parent),
-        _ => node.clone(),
+    let mut node = node.clone();
+    for _ in 0..MAX_ANCESTORS {
+        match ancestors(tree, &node).find(|ancestor| visible(tree, ancestor)) {
+            Some(parent) if nested_in(tree, &parent).as_ref() == Some(&node) => node = parent,
+            _ => break,
+        }
     }
+    node
 }
 
 // The top of the parents with no area above the node, whose parent's children flatten to the node's siblings.
 fn exposed<T: Tree>(tree: &T, node: &T::Node) -> T::Node {
-    match tree.parent(node) {
-        Some(parent) if !visible(tree, &parent) && tree.parent(&parent).is_some() => {
-            exposed(tree, &parent)
+    let mut node = node.clone();
+    for _ in 0..MAX_ANCESTORS {
+        match tree.parent(&node) {
+            Some(parent) if !visible(tree, &parent) && tree.parent(&parent).is_some() => {
+                node = parent
+            }
+            _ => break,
         }
-        _ => node.clone(),
     }
+    node
 }
 
 #[cfg(test)]
@@ -419,5 +549,359 @@ mod tests {
     fn finds_the_window_above_a_node() {
         assert_eq!(Fixture.window(&4), 0);
         assert_eq!(Fixture.window(&0), 0);
+    }
+
+    fn frame(x: f64, y: f64, width: f64, height: f64) -> Frame {
+        Frame {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn intersects_overlapping_frames() {
+        let a = frame(0., 0., 10., 10.);
+        assert_eq!(
+            a.intersect(&frame(5., -5., 10., 10.)),
+            Some(frame(5., 0., 5., 5.))
+        );
+        assert_eq!(
+            a.intersect(&frame(2., 3., 4., 5.)),
+            Some(frame(2., 3., 4., 5.))
+        );
+        assert_eq!(
+            frame(2., 3., 4., 5.).intersect(&a),
+            Some(frame(2., 3., 4., 5.))
+        );
+    }
+
+    #[test]
+    fn frames_that_only_touch_or_are_apart_do_not_intersect() {
+        let a = frame(0., 0., 10., 10.);
+        assert_eq!(a.intersect(&frame(10., 0., 10., 10.)), None);
+        assert_eq!(a.intersect(&frame(0., 10., 10., 10.)), None);
+        assert_eq!(a.intersect(&frame(20., 20., 5., 5.)), None);
+    }
+
+    #[test]
+    fn frames_with_no_area_intersect_nothing() {
+        let a = frame(0., 0., 10., 10.);
+        assert_eq!(a.intersect(&frame(5., 5., 0., 0.)), None);
+        assert_eq!(a.intersect(&frame(5., 5., 0., 3.)), None);
+        assert_eq!(a.intersect(&frame(5., 5., -3., 3.)), None);
+        assert_eq!(frame(5., 5., 3., -3.).intersect(&a), None);
+        assert_eq!(frame(20., 0., -30., 10.).intersect(&a), None);
+    }
+
+    // Counts the tree's answers by node, to see how often a walk asks after each.
+    struct Counting<'a, T: Tree> {
+        tree: &'a T,
+        frames: RefCell<Vec<T::Node>>,
+        parents: RefCell<Vec<T::Node>>,
+        children: RefCell<Vec<T::Node>>,
+    }
+
+    impl<'a, T: Tree> Counting<'a, T> {
+        fn new(tree: &'a T) -> Self {
+            Self {
+                tree,
+                frames: RefCell::default(),
+                parents: RefCell::default(),
+                children: RefCell::default(),
+            }
+        }
+
+        fn most(calls: &RefCell<Vec<T::Node>>) -> usize {
+            let calls = calls.borrow();
+            calls
+                .iter()
+                .map(|node| calls.iter().filter(|other| *other == node).count())
+                .max()
+                .unwrap_or(0)
+        }
+
+        fn asked_at_most_once(&self) -> bool {
+            [&self.frames, &self.parents, &self.children]
+                .into_iter()
+                .all(|calls| Self::most(calls) <= 1)
+        }
+
+        fn count(calls: &RefCell<Vec<T::Node>>, node: &T::Node) -> usize {
+            calls.borrow().iter().filter(|other| *other == node).count()
+        }
+    }
+
+    impl<T: Tree> Tree for Counting<'_, T> {
+        type Node = T::Node;
+
+        fn at(&self, point: Point) -> Option<T::Node> {
+            self.tree.at(point)
+        }
+
+        fn parent(&self, node: &T::Node) -> Option<T::Node> {
+            self.parents.borrow_mut().push(node.clone());
+            self.tree.parent(node)
+        }
+
+        fn children(&self, node: &T::Node) -> Vec<T::Node> {
+            self.children.borrow_mut().push(node.clone());
+            self.tree.children(node)
+        }
+
+        fn frame(&self, node: &T::Node) -> Option<Frame> {
+            self.frames.borrow_mut().push(node.clone());
+            self.tree.frame(node)
+        }
+
+        fn label(&self, node: &T::Node) -> String {
+            self.tree.label(node)
+        }
+    }
+
+    #[test]
+    fn a_step_asks_after_each_node_once() {
+        for node in 0..=11 {
+            for step in [Step::Up, Step::Down, Step::Previous, Step::Next] {
+                let counting = Counting::new(&Fixture);
+                let uncached = Aim {
+                    node: Some(node),
+                    trail: Vec::new(),
+                }
+                .step(&Fixture, step);
+                let aim = Aim {
+                    node: Some(node),
+                    trail: Vec::new(),
+                }
+                .step(&counting, step);
+                assert_eq!(aim, uncached);
+                assert!(
+                    counting.asked_at_most_once(),
+                    "{step:?} from {node} asked twice"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_step_shares_its_answers_with_what_follows() {
+        let counting = Counting::new(&Fixture);
+        let cached = Cached::new(&counting);
+        let aim = Aim {
+            node: Some(4),
+            trail: Vec::new(),
+        }
+        .step_in(&cached, Step::Up);
+        assert_eq!(aim.node, Some(2));
+        let frames = Counting::<Fixture>::count(&counting.frames, &2);
+        assert_eq!(frames, 1);
+        assert_eq!(cached.frame(&2), Fixture.frame(&2));
+        assert_eq!(cached.window(&2), 0);
+        assert_eq!(cached.frame(&0), Fixture.frame(&0));
+        assert_eq!(Counting::<Fixture>::count(&counting.frames, &2), frames);
+        assert_eq!(Counting::<Fixture>::count(&counting.parents, &2), 1);
+        assert!(counting.asked_at_most_once());
+    }
+
+    // A chain from 0 down to LENGTH, or a root with WIDTH leaves, all with no area.
+    struct Deep;
+    struct Wide;
+    const LENGTH: u32 = 1000;
+    const WIDTH: u32 = 1000;
+    const FLAT: Option<Frame> = Some(Frame {
+        x: 0.,
+        y: 0.,
+        width: 100.,
+        height: 0.,
+    });
+
+    impl Tree for Deep {
+        type Node = u32;
+
+        fn at(&self, _: Point) -> Option<u32> {
+            None
+        }
+
+        fn parent(&self, node: &u32) -> Option<u32> {
+            node.checked_sub(1)
+        }
+
+        fn children(&self, node: &u32) -> Vec<u32> {
+            match *node < LENGTH {
+                true => vec![node + 1],
+                false => vec![],
+            }
+        }
+
+        fn frame(&self, _: &u32) -> Option<Frame> {
+            FLAT
+        }
+
+        fn label(&self, node: &u32) -> String {
+            node.to_string()
+        }
+    }
+
+    impl Tree for Wide {
+        type Node = u32;
+
+        fn at(&self, _: Point) -> Option<u32> {
+            None
+        }
+
+        fn parent(&self, node: &u32) -> Option<u32> {
+            match node {
+                0 => None,
+                _ => Some(0),
+            }
+        }
+
+        fn children(&self, node: &u32) -> Vec<u32> {
+            match node {
+                0 => (1..=WIDTH).collect(),
+                _ => vec![],
+            }
+        }
+
+        fn frame(&self, _: &u32) -> Option<Frame> {
+            FLAT
+        }
+
+        fn label(&self, node: &u32) -> String {
+            node.to_string()
+        }
+    }
+
+    #[test]
+    fn the_walk_stops_at_the_depth_cap() {
+        let counting = Counting::new(&Deep);
+        assert_eq!(rendered(&counting, vec![0]), Vec::<u32>::new());
+        assert!(counting.children.borrow().len() <= MAX_DEPTH + 1);
+
+        let counting = Counting::new(&Deep);
+        assert_eq!(below(&counting, &0), None);
+        assert!(counting.children.borrow().len() <= MAX_DEPTH + 2);
+
+        assert_eq!(from_in(&Deep, 0, Step::Down).node, Some(0));
+        assert_eq!(Deep.window(&LENGTH), LENGTH - MAX_ANCESTORS as u32);
+    }
+
+    #[test]
+    fn the_walk_stops_at_the_visited_budget() {
+        let counting = Counting::new(&Wide);
+        assert_eq!(rendered(&counting, vec![0]), Vec::<u32>::new());
+        assert!(counting.children.borrow().len() <= MAX_VISITED);
+
+        let counting = Counting::new(&Wide);
+        assert_eq!(below(&counting, &0), None);
+        assert!(counting.children.borrow().len() <= MAX_VISITED + 1);
+
+        assert_eq!(from_in(&Wide, 0, Step::Down).node, Some(0));
+        assert_eq!(from_in(&Wide, 1, Step::Next).node, Some(1));
+    }
+
+    // 0 and 1 are each other's parent and only child, on the same frame.
+    struct Cycle;
+
+    impl Tree for Cycle {
+        type Node = u8;
+
+        fn at(&self, _: Point) -> Option<u8> {
+            Some(0)
+        }
+
+        fn parent(&self, node: &u8) -> Option<u8> {
+            Some(1 - node)
+        }
+
+        fn children(&self, node: &u8) -> Vec<u8> {
+            vec![1 - node]
+        }
+
+        fn frame(&self, _: &u8) -> Option<Frame> {
+            Some(frame(0., 0., 100., 100.))
+        }
+
+        fn label(&self, node: &u8) -> String {
+            node.to_string()
+        }
+    }
+
+    fn from_in<T: Tree>(tree: &T, node: T::Node, step: Step) -> Aim<T::Node> {
+        Aim {
+            node: Some(node),
+            trail: Vec::new(),
+        }
+        .step(tree, step)
+    }
+
+    #[test]
+    fn a_cycle_ends_the_walk() {
+        for step in [Step::Up, Step::Down, Step::Previous, Step::Next] {
+            assert!(from_in(&Cycle, 0, step).node.is_some());
+        }
+        assert!(Cycle.window(&0) <= 1);
+    }
+
+    // 0 is the window, holding 2, scrolled off with its child 4, then 1, then 3, then 6, scrolled off.
+    // 3 holds 9, scrolled off, which holds 8.
+    struct Scrolled;
+
+    impl Tree for Scrolled {
+        type Node = u8;
+
+        fn at(&self, _: Point) -> Option<u8> {
+            None
+        }
+
+        fn parent(&self, node: &u8) -> Option<u8> {
+            match node {
+                1..=3 | 6 => Some(0),
+                4 => Some(2),
+                9 => Some(3),
+                8 => Some(9),
+                _ => None,
+            }
+        }
+
+        fn children(&self, node: &u8) -> Vec<u8> {
+            match node {
+                0 => vec![2, 1, 3, 6],
+                2 => vec![4],
+                3 => vec![9],
+                9 => vec![8],
+                _ => vec![],
+            }
+        }
+
+        fn frame(&self, node: &u8) -> Option<Frame> {
+            match node {
+                0 => Some(frame(0., 0., 300., 100.)),
+                1 => Some(frame(0., 0., 100., 100.)),
+                3 => Some(frame(200., 0., 100., 100.)),
+                8 => Some(frame(210., 10., 20., 20.)),
+                _ => None,
+            }
+        }
+
+        fn label(&self, node: &u8) -> String {
+            node.to_string()
+        }
+    }
+
+    #[test]
+    fn siblings_skip_nodes_scrolled_off() {
+        assert_eq!(from_in(&Scrolled, 1, Step::Next).node, Some(3));
+        assert_eq!(from_in(&Scrolled, 3, Step::Next).node, Some(3));
+        assert_eq!(from_in(&Scrolled, 3, Step::Previous).node, Some(1));
+        assert_eq!(from_in(&Scrolled, 1, Step::Previous).node, Some(1));
+    }
+
+    #[test]
+    fn climbing_and_descending_skip_nodes_scrolled_off() {
+        assert_eq!(from_in(&Scrolled, 8, Step::Up).node, Some(3));
+        assert_eq!(from_in(&Scrolled, 3, Step::Down).node, Some(8));
+        assert_eq!(from_in(&Scrolled, 0, Step::Down).node, Some(1));
     }
 }
