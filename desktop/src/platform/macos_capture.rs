@@ -35,6 +35,12 @@ unsafe extern "C" {
 struct Handoff<T>(T);
 unsafe impl<T> Send for Handoff<T> {}
 
+impl<T> Handoff<T> {
+    fn into_inner(self) -> T {
+        self.0
+    }
+}
+
 type Answer<T> = Result<Handoff<T>, String>;
 
 #[derive(Clone, Copy)]
@@ -413,12 +419,14 @@ fn tiff_in_points(data: &NSData, size: NSSize) -> Option<Retained<NSData>> {
 pub fn write_clipboard_png(app: &AppHandle, png_bytes: &[u8]) -> Result<(), String> {
     let (width, height, scale) =
         crate::capture::png_dimensions_and_scale(png_bytes).map_err(|error| error.to_string())?;
-    let bytes = png_bytes.to_vec();
+    // Decode and size the TIFF off the main thread so large captures never stall UI work queued there.
+    let data = NSData::from_vec(png_bytes.to_vec());
+    let size = NSSize::new(f64::from(width) / scale, f64::from(height) / scale);
+    let tiff = tiff_in_points(&data, size);
+    let payload = Handoff((data, tiff));
     super::macos::on_main(app, move || -> Result<(), String> {
+        let (data, tiff) = payload.into_inner();
         let pasteboard = NSPasteboard::generalPasteboard();
-        let data = NSData::from_vec(bytes);
-        let size = NSSize::new(f64::from(width) / scale, f64::from(height) / scale);
-        let tiff = tiff_in_points(&data, size);
         let types = match tiff {
             Some(_) => NSArray::from_slice(&[unsafe { NSPasteboardTypePNG }, unsafe {
                 NSPasteboardTypeTIFF

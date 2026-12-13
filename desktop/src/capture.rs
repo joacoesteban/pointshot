@@ -6,7 +6,7 @@ use png::{BitDepth, ColorType, Compression, Filter, PixelDimensions, Unit};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::Cursor;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tauri::http::{Method, Request, Response, StatusCode, header};
 
 // A point is 1/72 inch, and pHYs counts pixels per metre.
@@ -262,19 +262,26 @@ pub fn composite_slices(
 }
 
 struct FrozenSession {
-    slices: Vec<DisplaySlice>,
+    generation: u64,
+    slices: Arc<[DisplaySlice]>,
     screens: HashMap<String, Frame>,
     backdrops: HashMap<String, Vec<u8>>,
     coord_is_points: bool,
 }
 
 #[derive(Default)]
+struct FreezeState {
+    generation: u64,
+    session: Option<FrozenSession>,
+}
+
+#[derive(Default)]
 pub struct FreezeBuffer {
-    state: Mutex<Option<FrozenSession>>,
+    state: Mutex<FreezeState>,
 }
 
 impl FreezeBuffer {
-    fn state(&self) -> MutexGuard<'_, Option<FrozenSession>> {
+    fn state(&self) -> MutexGuard<'_, FreezeState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -284,8 +291,12 @@ impl FreezeBuffer {
         screens: HashMap<String, Frame>,
         coord_is_points: bool,
     ) {
-        *self.state() = Some(FrozenSession {
-            slices,
+        let mut state = self.state();
+        state.generation = state.generation.wrapping_add(1);
+        let generation = state.generation;
+        state.session = Some(FrozenSession {
+            generation,
+            slices: Arc::from(slices),
             screens,
             backdrops: HashMap::new(),
             coord_is_points,
@@ -293,35 +304,45 @@ impl FreezeBuffer {
     }
 
     pub fn clear(&self) {
-        *self.state() = None;
+        self.state().session = None;
     }
 
     #[cfg(test)]
     pub fn is_active(&self) -> bool {
-        self.state().is_some()
+        self.state().session.is_some()
     }
 
     pub fn crop(&self, frame: Frame) -> Option<anyhow::Result<CapturedImage>> {
-        self.state().as_ref().map(
-            |FrozenSession {
-                 slices,
-                 coord_is_points,
-                 ..
-             }| composite_slices(frame, slices, *coord_is_points),
-        )
+        let (slices, coord_is_points) = {
+            let state = self.state();
+            let session = state.session.as_ref()?;
+            (Arc::clone(&session.slices), session.coord_is_points)
+        };
+        Some(composite_slices(frame, &slices, coord_is_points))
     }
 
-    // Backdrops encode lazily inside the async protocol's blocking pool so opening the overlays never waits for every display's PNG.
+    // Encode outside the lock so multi-monitor backdrops run in parallel and never stall crop or clear.
     pub fn backdrop(&self, label: &str) -> Option<Vec<u8>> {
-        let mut guard = self.state();
-        let session = guard.as_mut()?;
-        if let Some(cached) = session.backdrops.get(label) {
-            return Some(cached.clone());
-        }
-        let &screen = session.screens.get(label)?;
-        let cropped = composite_slices(screen, &session.slices, session.coord_is_points).ok()?;
+        let (generation, slices, screen, coord_is_points) = {
+            let state = self.state();
+            let session = state.session.as_ref()?;
+            if let Some(cached) = session.backdrops.get(label) {
+                return Some(cached.clone());
+            }
+            (
+                session.generation,
+                Arc::clone(&session.slices),
+                *session.screens.get(label)?,
+                session.coord_is_points,
+            )
+        };
+        let cropped = composite_slices(screen, &slices, coord_is_points).ok()?;
         let png = encode_fast_png(&cropped.image, cropped.icc_profile.as_deref()).ok()?;
-        session.backdrops.insert(label.to_string(), png.clone());
+        if let Some(session) = self.state().session.as_mut()
+            && session.generation == generation
+        {
+            session.backdrops.insert(label.to_string(), png.clone());
+        }
         Some(png)
     }
 
