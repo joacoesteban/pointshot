@@ -2,6 +2,8 @@
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "macos")]
+mod macos_capture;
 #[cfg(target_os = "windows")]
 mod windows;
 
@@ -9,9 +11,11 @@ mod windows;
 pub use linux::{Accessibility, focus, tray_supported, ungrab};
 #[cfg(target_os = "macos")]
 pub use macos::{
-    Accessibility, cursor, grab, grant, logical_code, overlay, permissions, physical_code,
-    pixels_per_unit, place, ungrab, watch_layout,
+    Accessibility, cursor, grab, grant, logical_code, offstage_delay, overlay, permissions,
+    physical_code, pixels_per_unit, place, ungrab, watch_layout,
 };
+#[cfg(target_os = "macos")]
+pub use macos_capture::write_clipboard_png;
 #[cfg(target_os = "windows")]
 pub use windows::{Accessibility, focus, grab, overlay, ungrab};
 
@@ -98,19 +102,87 @@ struct Key {
     meta_key: bool,
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-fn xcap_capture(frame: crate::tree::Frame) -> anyhow::Result<image::RgbaImage> {
+// Long enough for the window server to take the overlays off screen before the capture.
+#[cfg(not(target_os = "macos"))]
+pub fn offstage_delay() -> std::time::Duration {
+    std::time::Duration::from_millis(200)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn write_clipboard_rgba(
+    app: &tauri::AppHandle,
+    image: &image::RgbaImage,
+) -> Result<(), String> {
+    use tauri_plugin_clipboard_manager::ClipboardExt;
+    app.clipboard()
+        .write_image(&tauri::image::Image::new(
+            image.as_raw(),
+            image.width(),
+            image.height(),
+        ))
+        .map_err(|error| error.to_string())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn write_clipboard_png(app: &tauri::AppHandle, png_bytes: &[u8]) -> Result<(), String> {
+    let image = image::load_from_memory_with_format(png_bytes, image::ImageFormat::Png)
+        .map_err(|error| error.to_string())?
+        .to_rgba8();
+    write_clipboard_rgba(app, &image)
+}
+
+// xcap measures monitors in physical pixels, the units Windows frames are in, so each slice maps one to one onto the frame.
+#[cfg(target_os = "windows")]
+fn xcap_slice(
+    monitor: &xcap::Monitor,
+    area: crate::tree::Frame,
+) -> anyhow::Result<crate::capture::DisplaySlice> {
     let round = |value: f64| value.round() as i32;
-    let center = frame.center();
-    let monitor = xcap::Monitor::from_point(round(center.x), round(center.y))?;
-    let (x, y) = (round(frame.x) - monitor.x()?, round(frame.y) - monitor.y()?);
-    let (left, top) = (x.max(0), y.max(0));
-    let right = (x + round(frame.width)).min(monitor.width()? as i32);
-    let bottom = (y + round(frame.height)).min(monitor.height()? as i32);
-    Ok(monitor.capture_region(
-        u32::try_from(left)?,
-        u32::try_from(top)?,
-        u32::try_from(right - left)?,
-        u32::try_from(bottom - top)?,
-    )?)
+    let (left, top) = (round(area.x) - monitor.x()?, round(area.y) - monitor.y()?);
+    let right = (left + round(area.width)).min(i32::try_from(monitor.width()?)?);
+    let bottom = (top + round(area.height)).min(i32::try_from(monitor.height()?)?);
+    let (left, top) = (left.max(0), top.max(0));
+    Ok(crate::capture::DisplaySlice {
+        frame: area,
+        scale: f64::from(monitor.scale_factor()?),
+        image: monitor.capture_region(
+            u32::try_from(left)?,
+            u32::try_from(top)?,
+            u32::try_from(right - left)?,
+            u32::try_from(bottom - top)?,
+        )?,
+        icc_profile: None,
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn xcap_frame(monitor: &xcap::Monitor) -> anyhow::Result<crate::tree::Frame> {
+    Ok(crate::tree::Frame {
+        x: f64::from(monitor.x()?),
+        y: f64::from(monitor.y()?),
+        width: f64::from(monitor.width()?),
+        height: f64::from(monitor.height()?),
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn xcap_capture(frame: crate::tree::Frame) -> anyhow::Result<crate::capture::CapturedImage> {
+    let slices = xcap::Monitor::all()?
+        .iter()
+        .map(|monitor| Ok((monitor, xcap_frame(monitor)?)))
+        .collect::<anyhow::Result<Vec<_>>>()?
+        .into_iter()
+        .filter_map(|(monitor, bounds)| {
+            crate::capture::intersect(frame, bounds).map(|area| xcap_slice(monitor, area))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    crate::capture::composite_slices(frame, &slices, false)
+}
+
+#[cfg(target_os = "windows")]
+fn xcap_capture_displays() -> anyhow::Result<Vec<crate::capture::DisplaySlice>> {
+    xcap::Monitor::all()?
+        .iter()
+        .map(|monitor| xcap_slice(monitor, xcap_frame(monitor)?))
+        .collect()
 }

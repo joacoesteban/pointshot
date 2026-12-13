@@ -1,6 +1,6 @@
+use crate::capture::{CaptureRequest, CapturedImage, DisplaySlice};
 use crate::platform::Accessibility;
 use crate::tree::{Aim, Frame, Step, Tree};
-use image::RgbaImage;
 use serde::Serialize;
 use std::sync::mpsc;
 use tokio::sync::oneshot;
@@ -62,22 +62,43 @@ impl Session {
     }
 
     // An area or a display has no picked node, so the source is whatever shows at the frame's center.
-    fn finish(&mut self, frame: Option<Frame>) -> Source {
-        let source = self
-            .tree
-            .as_ref()
-            .zip(frame)
-            .and_then(|(tree, frame)| tree.at(frame.center()).map(|node| tree.source(&node)));
+    fn finish(&mut self, frame: Option<Frame>, window_mode: bool) -> (Source, Option<u32>) {
+        let (source, window_id) = match (self.tree.as_ref(), frame) {
+            (Some(tree), Some(frame)) => {
+                let picked = match window_mode {
+                    true => self.aim.node.clone().or_else(|| tree.at(frame.center())),
+                    false => tree.at(frame.center()),
+                };
+                match picked {
+                    Some(node) => (
+                        tree.source(&node),
+                        match window_mode {
+                            true => tree.window_id(&node),
+                            false => None,
+                        },
+                    ),
+                    None => (Source::default(), None),
+                }
+            }
+            _ => (Source::default(), None),
+        };
         self.tree.iter().for_each(Accessibility::release);
         self.aim = Aim::default();
-        source.unwrap_or_default()
+        (source, window_id)
     }
 
-    fn capture(&self, frame: Frame) -> anyhow::Result<RgbaImage> {
+    fn capture(&self, request: CaptureRequest) -> anyhow::Result<CapturedImage> {
         self.tree
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("the accessibility tree is not connected"))?
-            .capture(frame)
+            .capture(request)
+    }
+
+    fn capture_displays(&self) -> anyhow::Result<Vec<DisplaySlice>> {
+        self.tree
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("the accessibility tree is not connected"))?
+            .capture_displays()
     }
 }
 
@@ -117,11 +138,16 @@ impl Picker {
         self.run(move |session| session.step(step)).await
     }
 
-    pub async fn finish(&self, frame: Option<Frame>) -> Source {
-        self.run(move |session| session.finish(frame)).await
+    pub async fn finish(&self, frame: Option<Frame>, window_mode: bool) -> (Source, Option<u32>) {
+        self.run(move |session| session.finish(frame, window_mode))
+            .await
     }
 
-    pub async fn capture(&self, frame: Frame) -> anyhow::Result<RgbaImage> {
-        self.run(move |session| session.capture(frame)).await
+    pub async fn capture(&self, request: CaptureRequest) -> anyhow::Result<CapturedImage> {
+        self.run(move |session| session.capture(request)).await
+    }
+
+    pub async fn capture_displays(&self) -> anyhow::Result<Vec<DisplaySlice>> {
+        self.run(|session| session.capture_displays()).await
     }
 }

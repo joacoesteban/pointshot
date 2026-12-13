@@ -26,6 +26,8 @@ struct Data {
     shortcuts: BTreeMap<String, String>,
     #[serde(default)]
     show_in_dock: bool,
+    #[serde(default)]
+    freeze_frame: bool,
 }
 
 pub struct Config {
@@ -178,6 +180,14 @@ impl Config {
     pub fn set_show_in_dock(&self, show: bool) -> Result<(), String> {
         self.update(|data| data.show_in_dock = show)
     }
+
+    pub fn freeze_frame(&self) -> bool {
+        self.data().freeze_frame
+    }
+
+    pub fn set_freeze_frame(&self, enabled: bool) -> Result<(), String> {
+        self.update(|data| data.freeze_frame = enabled)
+    }
 }
 
 #[tauri::command]
@@ -210,6 +220,16 @@ pub fn set_show_in_dock(
     config.set_show_in_dock(show)?;
     crate::window::sync_activation_policy(&app);
     Ok(())
+}
+
+#[tauri::command]
+pub fn get_freeze_frame(config: State<'_, Config>) -> bool {
+    config.freeze_frame()
+}
+
+#[tauri::command]
+pub fn set_freeze_frame(config: State<'_, Config>, enabled: bool) -> Result<(), String> {
+    config.set_freeze_frame(enabled)
 }
 
 #[cfg(test)]
@@ -327,6 +347,15 @@ mod tests {
         assert!(!config.show_in_dock());
         config.set_show_in_dock(true).unwrap();
         assert!(Config::load(path).show_in_dock());
+    }
+
+    #[test]
+    fn freeze_frame_persists() {
+        let path = scratch("config.json");
+        let config = Config::load(path.clone());
+        assert!(!config.freeze_frame());
+        config.set_freeze_frame(true).unwrap();
+        assert!(Config::load(path).freeze_frame());
     }
 
     #[test]

@@ -128,10 +128,24 @@ cannot decrypt the profile; never run these tasks unless asked.
   custom `shot://` protocol), and `lib/clipboard.ts` for `ui/clipboard.ts`,
   which copies through the app. Downloads with a folder or Save As go to
   `src/download.rs`, reading `shot://` PNGs straight from disk, and
-  `src/stage.rs` reads the resolution and limit directly from `Config`, scaling
-  Standard captures to one pixel per point before copying to the clipboard and
-  saving directly to `ShotStore` under `app:<name>` (which `siteOf` reads as
-  the app's name), titled by its window, and bumping `shotsRevision`. The
+  `src/stage.rs` reads the resolution, limit and freeze-frame preference
+  directly from `Config`, scaling Standard captures to one pixel per point
+  before encoding PNGs with source display ICC profiles and Retina `pHYs` DPI
+  (`src/capture.rs`), copying to the clipboard (`src/clipboard.rs`, writing
+  `NSPasteboardTypePNG` plus point-sized `NSImage` TIFF on macOS so Display P3
+  colors and 1× logical sizing survive both fresh captures and library
+  re-copies) and saving directly to `ShotStore` under `app:<name>` (which
+  `siteOf` reads as the app's name), titled by its window, and bumping
+  `shotsRevision`. On macOS, `src/platform/macos_capture.rs` captures through
+  `ScreenCaptureKit` (`SCScreenshotManager` / `SCContentFilter`), excluding
+  Pointshot's own PID so there is no offstage sleep, capturing individual
+  windows with transparent rounded corners and native drop shadows in Window
+  mode, and compositing multi-monitor spanning frames across intersecting
+  displays (`src/capture.rs`, shared with Windows `xcap`). When freeze-frame is
+  enabled, `src/stage.rs` snapshots every display before opening the overlays,
+  serves the frozen backdrops over `shot://localhost/freeze/<label>`, and crops
+  directly from the frozen buffer on pick (preferring direct window capture when
+  Window mode resolves a window ID, falling back to the frozen crop if it fails). The
   extension's commands work from anywhere: its four captures open the overlay
   pinned to their mode, and its popup toggle shows or hides the extension's
   popup in a window of its own (`ui/popup.svelte`, `src/popup.rs`), which fits

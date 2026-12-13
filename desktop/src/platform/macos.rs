@@ -1,6 +1,8 @@
+use crate::capture::{CaptureRequest, CapturedImage, DisplaySlice};
 use crate::permissions::{Permission, Permissions};
 use crate::picker::{Picker, Source};
 use crate::platform::Key;
+use crate::platform::macos_capture;
 use crate::shortcut::Hotkey;
 use crate::stage::{Screen, Stage};
 use crate::tree::{Frame, Point, Step, Tree};
@@ -22,9 +24,8 @@ use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 use core_graphics::geometry::{CGPoint, CGRect, CGSize};
 use core_graphics::window::{
     kCGNullWindowID, kCGWindowBounds, kCGWindowListExcludeDesktopElements,
-    kCGWindowListOptionOnScreenOnly, kCGWindowOwnerPID,
+    kCGWindowListOptionOnScreenOnly, kCGWindowNumber, kCGWindowOwnerPID,
 };
-use image::RgbaImage;
 use objc2::rc::Retained;
 use objc2::runtime::NSObjectProtocol;
 use objc2::{MainThreadMarker, msg_send, sel};
@@ -163,6 +164,8 @@ unsafe extern "C" {
     fn AXIsProcessTrusted() -> bool;
     fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> bool;
     static kAXTrustedCheckOptionPrompt: CFStringRef;
+    // Private, but the only way from an AX window to its window server ID, which every screenshot utility relies on.
+    fn _AXUIElementGetWindow(element: ElementRef, out: *mut u32) -> i32;
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -267,24 +270,35 @@ impl Accessibility {
     }
 
     fn owner_at(&self, point: Point) -> Option<i32> {
-        let windows: CFArray<CFDictionary<CFString, CFType>> = unsafe {
-            CFArray::wrap_under_create_rule(CGWindowListCopyWindowInfo(
-                kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
-                kCGNullWindowID,
-            ))
-        };
-        let owner_key = unsafe { CFString::wrap_under_get_rule(kCGWindowOwnerPID) };
-        let bounds_key = unsafe { CFString::wrap_under_get_rule(kCGWindowBounds) };
-        windows.iter().find_map(|window| {
-            let pid = window.find(&owner_key)?.downcast::<CFNumber>()?.to_i32()?;
-            let bounds = CGRect::from_dict_representation(
-                &window.find(&bounds_key)?.downcast::<CFDictionary>()?,
-            )?;
-            match (pid == self.pid, frame_of(bounds).contains(point)) {
-                (false, true) => Some(pid),
-                _ => None,
+        on_screen_windows()
+            .into_iter()
+            .find_map(|OnScreen { pid, frame, .. }| {
+                match (pid == self.pid, frame.contains(point)) {
+                    (false, true) => Some(pid),
+                    _ => None,
+                }
+            })
+    }
+
+    // The window server's ID of the node's window, which ScreenCaptureKit captures on its own, shadow and all.
+    pub fn window_id(&self, node: &Element) -> Option<u32> {
+        let window = self
+            .attribute(node, "AXWindow")
+            .and_then(|window| window.downcast::<Element>())
+            .unwrap_or_else(|| self.window(node));
+        let mut id = 0;
+        match unsafe { _AXUIElementGetWindow(window.as_concrete_TypeRef(), &mut id) } {
+            SUCCESS if id != 0 => Some(id),
+            _ => {
+                let (pid, bounds) = (pid_of(&window)?, self.frame(&window)?);
+                on_screen_windows()
+                    .into_iter()
+                    .find(|candidate| {
+                        candidate.pid == pid && rounded(candidate.frame) == rounded(bounds)
+                    })
+                    .map(|OnScreen { id, .. }| id)
             }
-        })
+        }
     }
 
     // Electron builds its accessibility tree only for a client that sets this on the application, about a second after it does.
@@ -351,9 +365,67 @@ impl Accessibility {
         }
     }
 
-    pub fn capture(&self, frame: Frame) -> anyhow::Result<RgbaImage> {
-        crate::platform::xcap_capture(frame)
+    pub fn capture(
+        &self,
+        CaptureRequest { frame, window_id }: CaptureRequest,
+    ) -> anyhow::Result<CapturedImage> {
+        match window_id {
+            Some(window_id) => macos_capture::capture_window(window_id)
+                .or_else(|_| macos_capture::capture_frame(frame, self.pid)),
+            None => macos_capture::capture_frame(frame, self.pid),
+        }
     }
+
+    pub fn capture_displays(&self) -> anyhow::Result<Vec<DisplaySlice>> {
+        macos_capture::capture_displays(self.pid)
+    }
+}
+
+// ScreenCaptureKit leaves Pointshot's own windows out, so the overlays need no time to leave the screen.
+pub fn offstage_delay() -> Duration {
+    Duration::ZERO
+}
+
+struct OnScreen {
+    id: u32,
+    pid: i32,
+    frame: Frame,
+}
+
+fn rounded(
+    Frame {
+        x,
+        y,
+        width,
+        height,
+    }: Frame,
+) -> [i64; 4] {
+    [x, y, width, height].map(|value| value.round() as i64)
+}
+
+fn on_screen_windows() -> Vec<OnScreen> {
+    let windows: CFArray<CFDictionary<CFString, CFType>> = unsafe {
+        CFArray::wrap_under_create_rule(CGWindowListCopyWindowInfo(
+            kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+            kCGNullWindowID,
+        ))
+    };
+    let number_key = unsafe { CFString::wrap_under_get_rule(kCGWindowNumber) };
+    let owner_key = unsafe { CFString::wrap_under_get_rule(kCGWindowOwnerPID) };
+    let bounds_key = unsafe { CFString::wrap_under_get_rule(kCGWindowBounds) };
+    windows
+        .iter()
+        .filter_map(|window| {
+            let number = |key: &CFString| window.find(key)?.downcast::<CFNumber>();
+            Some(OnScreen {
+                id: u32::try_from(number(&number_key)?.to_i64()?).ok()?,
+                pid: number(&owner_key)?.to_i32()?,
+                frame: frame_of(CGRect::from_dict_representation(
+                    &window.find(&bounds_key)?.downcast::<CFDictionary>()?,
+                )?),
+            })
+        })
+        .collect()
 }
 
 fn application(pid: i32) -> Element {
@@ -398,7 +470,7 @@ pub fn pixels_per_unit(scale: f64) -> f64 {
     scale
 }
 
-fn on_main<T: Send + 'static>(
+pub(crate) fn on_main<T: Send + 'static>(
     app: &AppHandle,
     task: impl FnOnce() -> T + Send + 'static,
 ) -> Option<T> {

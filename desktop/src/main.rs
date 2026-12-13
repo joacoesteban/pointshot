@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod capture;
 mod clipboard;
 mod config;
 mod download;
@@ -64,11 +65,16 @@ fn main() {
         .register_asynchronous_uri_scheme_protocol(store::SCHEME, |ctx, request, responder| {
             let app = ctx.app_handle().clone();
             tauri::async_runtime::spawn_blocking(move || {
-                responder.respond(app.state::<ShotStore>().protocol_response(&request));
+                let response = app
+                    .state::<capture::FreezeBuffer>()
+                    .protocol_response(&request)
+                    .unwrap_or_else(|| app.state::<ShotStore>().protocol_response(&request));
+                responder.respond(response);
             });
         })
         .manage(Picker::spawn())
         .manage(Stage::default())
+        .manage(capture::FreezeBuffer::default())
         .manage(shortcut::Hotkey::default())
         .manage(window::MainState::default())
         .setup(|app| {
@@ -110,6 +116,8 @@ fn main() {
             config::storage_set,
             config::get_show_in_dock,
             config::set_show_in_dock,
+            config::get_freeze_frame,
+            config::set_freeze_frame,
             download::download,
             permissions::permissions,
             permissions::grant,
@@ -139,7 +147,7 @@ fn main() {
                 api.prevent_exit();
             }
             RunEvent::Exit => {
-                tauri::async_runtime::block_on(app.state::<Picker>().finish(None));
+                tauri::async_runtime::block_on(app.state::<Picker>().finish(None, false));
             }
             #[cfg(target_os = "macos")]
             RunEvent::Reopen { .. } => {

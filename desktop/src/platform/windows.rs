@@ -1,7 +1,7 @@
+use crate::capture::{CaptureRequest, CapturedImage, DisplaySlice};
 use crate::picker::Source;
 use crate::platform::Key;
 use crate::tree::{Frame, Point, Tree};
-use image::RgbaImage;
 use std::cell::{Cell, RefCell};
 use tauri::{AppHandle, Emitter, WebviewWindow};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -128,8 +128,19 @@ impl Accessibility {
 
     pub fn release(&self) {}
 
-    pub fn capture(&self, frame: Frame) -> anyhow::Result<RgbaImage> {
+    pub fn capture(
+        &self,
+        CaptureRequest { frame, .. }: CaptureRequest,
+    ) -> anyhow::Result<CapturedImage> {
         crate::platform::xcap_capture(frame)
+    }
+
+    pub fn capture_displays(&self) -> anyhow::Result<Vec<DisplaySlice>> {
+        crate::platform::xcap_capture_displays()
+    }
+
+    pub fn window_id(&self, _: &Node) -> Option<u32> {
+        None
     }
 }
 

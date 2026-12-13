@@ -9,11 +9,18 @@
 
   let launchAtLogin = $state(false)
   let showInDock = $state(false)
+  let freezeFrame = $state(false)
   let macos = $state(false)
 
   void ResultAsync.fromPromise(invoke<boolean>('autostart_enabled'), String).map(
     (enabled) => {
       launchAtLogin = enabled
+    },
+  )
+
+  void ResultAsync.fromPromise(invoke<boolean>('get_freeze_frame'), String).map(
+    (enabled) => {
+      freezeFrame = enabled
     },
   )
 
@@ -54,10 +61,28 @@
       toast.error(t('settingNotSaved'))
     })
   }
+
+  const toggleFreezeFrame = () => {
+    const next = !freezeFrame
+    freezeFrame = next
+    void ResultAsync.fromPromise(
+      invoke('set_freeze_frame', { enabled: next }),
+      String,
+    ).mapErr(() => {
+      freezeFrame = !next
+      toast.error(t('settingNotSaved'))
+    })
+  }
 </script>
 
 <section>
   <h2 class="blend">{say('sectionDesktop')}</h2>
+  <Row title={say('freezeFrame')} help={say('freezeFrameHelp')}>
+    <Toggle
+      checked={freezeFrame}
+      title={say('freezeFrame')}
+      onclick={toggleFreezeFrame} />
+  </Row>
   <Row title={say('launchAtLogin')} help={say('launchAtLoginHelp')}>
     <Toggle
       checked={launchAtLogin}
