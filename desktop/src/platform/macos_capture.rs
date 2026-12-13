@@ -5,8 +5,8 @@ use block2::RcBlock;
 use core_graphics::display::CGDisplay;
 use image::RgbaImage;
 use objc2::rc::Retained;
-use objc2::runtime::{AnyClass, AnyObject};
-use objc2::{AnyThread as _, class, msg_send};
+use objc2::runtime::{AnyClass, AnyObject, NSObjectProtocol};
+use objc2::{AnyThread as _, class, msg_send, sel};
 use objc2_app_kit::{NSPasteboard, NSPasteboardTypePNG, NSPasteboardTypeTIFF};
 use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
@@ -271,7 +271,9 @@ pub fn capture_window(window_id: u32) -> anyhow::Result<CapturedImage> {
     unsafe {
         config.setIgnoreShadowsSingleWindow(false);
         config.setShouldBeOpaque(false);
-        config.setIncludeChildWindows(true);
+        if config.respondsToSelector(sel!(setIncludeChildWindows:)) {
+            config.setIncludeChildWindows(true);
+        }
     }
     let image = capture_image(&filter, &config)?;
     let (image, icc_profile) =
