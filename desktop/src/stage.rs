@@ -8,10 +8,10 @@ use crate::popup::POPUP;
 use crate::store::{NewShotMeta, ShotStore};
 use crate::tree::{Frame, Point, Step};
 use crate::window::{self, Pending};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{
     AppHandle, Emitter, Manager, Monitor, PhysicalPosition, PhysicalSize, State, WebviewUrl,
     WebviewWindow, WebviewWindowBuilder,
@@ -19,10 +19,7 @@ use tauri::{
 use tokio::sync::oneshot;
 
 pub const MAIN: &str = "main";
-const TOAST_PREFIX: &str = "toast-";
-// Room for the extension's toast at the bottom of a display, in points, and how long it stays: the toast's own two seconds and its exit.
-const TOAST_SIZE: (f64, f64) = (480., 96.);
-const TOAST_FOR: Duration = Duration::from_millis(2600);
+const OVERLAY_PREFIX: &str = "overlay-";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Screen {
@@ -33,7 +30,7 @@ pub struct Screen {
 
 // An overlay measures in CSS pixels from its own corner, which the scale turns into physical pixels on its display.
 impl Screen {
-    fn of(monitor: &Monitor) -> Self {
+    pub(crate) fn of(monitor: &Monitor) -> Self {
         Self {
             origin: *monitor.position(),
             size: *monitor.size(),
@@ -131,9 +128,30 @@ pub enum Walk {
     Next,
 }
 
+// What an overlay needs to start a session: the mode it is pinned to, the frozen backdrop if any, and the modifiers already held.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionPayload {
+    pub mode: String,
+    pub freeze_nonce: Option<String>,
+    pub held: platform::Modifiers,
+}
+
+// The pixels around the pointer for Area mode's loupe.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoupePatch {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+// Overlays stay built and hidden between sessions, one per display, so a capture opens without waiting for a webview to load.
 #[derive(Default)]
 pub struct Stage {
+    pool: Mutex<HashMap<String, Screen>>,
     screens: Mutex<HashMap<String, Screen>>,
+    session_state: Mutex<Option<SessionPayload>>,
     aimed: Mutex<Option<Option<Aimed>>>,
     ending: Mutex<Option<oneshot::Sender<Option<Picked>>>>,
     running: tokio::sync::Mutex<()>,
@@ -153,26 +171,34 @@ impl Stage {
             .ok_or_else(|| format!("{label} is not an overlay"))
     }
 
-    fn open(
-        &self,
-        app: &AppHandle,
-        screens: HashMap<String, Screen>,
-        home: Option<Screen>,
-        mode: &str,
-        freeze_nonce: Option<&str>,
-        warm_up: bool,
-    ) -> tauri::Result<()> {
-        *locked(&self.screens) = screens.clone();
-        *locked(&self.aimed) = None;
-        platform::grab(app, warm_up)?;
-        let overlays = screens
+    // One hidden overlay per display, placed on it: new displays get one, gone ones lose theirs, and moved ones are placed again.
+    fn sync_overlays(&self, app: &AppHandle) -> tauri::Result<HashMap<String, Screen>> {
+        let target: HashMap<String, Screen> = app
+            .available_monitors()?
             .iter()
-            .map(|(label, screen)| {
-                let url = match freeze_nonce {
-                    Some(nonce) => format!("overlay.html?mode={mode}&freeze={nonce}"),
-                    None => format!("overlay.html?mode={mode}"),
-                };
-                let window = WebviewWindowBuilder::new(app, label, WebviewUrl::App(url.into()))
+            .enumerate()
+            .map(|(index, monitor)| (format!("{OVERLAY_PREFIX}{index}"), Screen::of(monitor)))
+            .collect();
+        let pooled = locked(&self.pool).clone();
+        pooled
+            .keys()
+            .filter(|label| !target.contains_key(*label))
+            .for_each(|label| {
+                app.get_webview_window(label).map(|window| window.destroy());
+            });
+        for (label, screen) in &target {
+            match app.get_webview_window(label) {
+                Some(window) => {
+                    if pooled.get(label) != Some(screen) {
+                        platform::place(&window, screen)?;
+                    }
+                }
+                None => {
+                    let window = WebviewWindowBuilder::new(
+                        app,
+                        label,
+                        WebviewUrl::App("overlay.html".into()),
+                    )
                     .title("Pointshot")
                     .transparent(true)
                     .decorations(false)
@@ -184,17 +210,60 @@ impl Stage {
                     .focused(false)
                     .visible(false)
                     .build()?;
-                platform::overlay(&window)?;
-                platform::place(&window, screen)?;
-                window.show()?;
-                Ok((*screen, window))
-            })
-            .collect::<tauri::Result<Vec<_>>>()?;
+                    platform::overlay(&window)?;
+                    platform::place(&window, screen)?;
+                }
+            }
+        }
+        *locked(&self.pool) = target.clone();
+        Ok(target)
+    }
+
+    // Readies the overlays while no session is running, so one that is never disturbs its own.
+    pub fn warm(&self, app: &AppHandle) {
+        if let Ok(_running) = self.running.try_lock() {
+            self.sync_overlays(app).ok();
+        }
+    }
+
+    pub fn destroy_all(&self, app: &AppHandle) {
+        locked(&self.screens).clear();
+        locked(&self.pool).drain().for_each(|(label, _)| {
+            app.get_webview_window(&label)
+                .map(|window| window.destroy());
+        });
+    }
+
+    fn open(
+        &self,
+        app: &AppHandle,
+        screens: HashMap<String, Screen>,
+        home: Option<Screen>,
+        mode: &str,
+        freeze_nonce: Option<&str>,
+        warm_up: bool,
+    ) -> tauri::Result<()> {
+        let payload = SessionPayload {
+            mode: mode.to_owned(),
+            freeze_nonce: freeze_nonce.map(ToOwned::to_owned),
+            held: platform::modifiers(),
+        };
+        *locked(&self.session_state) = Some(payload.clone());
+        *locked(&self.screens) = screens.clone();
         *locked(&self.aimed) = None;
-        overlays
-            .iter()
-            .find(|(screen, _)| Some(*screen) == home)
-            .map_or(Ok(()), |(_, window)| platform::focus(window))
+        platform::grab(app, warm_up)?;
+        let mut focused = None;
+        for (label, screen) in &screens {
+            app.emit_to(label.as_str(), "session", &payload)?;
+            let Some(window) = app.get_webview_window(label) else {
+                continue;
+            };
+            window.show()?;
+            if Some(*screen) == home {
+                focused = Some(window);
+            }
+        }
+        focused.map_or(Ok(()), |window| platform::focus(&window))
     }
 
     // The overlay on the display at a point in native units, and the point in its CSS pixels.
@@ -209,10 +278,17 @@ impl Stage {
         platform::ungrab(app).ok();
         app.state::<FreezeBuffer>().clear();
         *locked(&self.aimed) = None;
-        locked(&self.screens).drain().for_each(|(label, _)| {
-            app.get_webview_window(&label)
-                .map(|window| window.destroy());
-        });
+        *locked(&self.session_state) = None;
+        let screens: Vec<String> = locked(&self.screens)
+            .drain()
+            .map(|(label, _)| label)
+            .collect();
+        for label in screens {
+            app.emit_to(label.as_str(), "reset", ()).ok();
+            if let Some(window) = app.get_webview_window(&label) {
+                window.hide().ok();
+            }
+        }
     }
 
     fn end(&self, picked: Option<Picked>) {
@@ -223,6 +299,7 @@ impl Stage {
 
     // An overlay closed from outside, with Command+W or Alt+F4, cancels the session, which would otherwise wait for it forever.
     pub fn closed(&self, label: &str) {
+        locked(&self.pool).remove(label);
         if locked(&self.screens).contains_key(label) {
             self.end(None);
         }
@@ -260,12 +337,8 @@ impl Stage {
     ) -> anyhow::Result<Option<String>> {
         picker.connect().await?;
         let warm_up = picker.prepare().await;
-        let screens: HashMap<String, Screen> = app
-            .available_monitors()?
-            .iter()
-            .enumerate()
-            .map(|(index, monitor)| (format!("overlay-{index}"), Screen::of(monitor)))
-            .collect();
+        // Synced before the freeze, so the frozen displays are the overlays'.
+        let screens = self.sync_overlays(app)?;
         let freeze_nonce = match app.state::<Config>().freeze_frame() {
             true => {
                 if hid_window {
@@ -361,7 +434,7 @@ pub fn monitor(app: &AppHandle) -> Option<Monitor> {
 }
 
 // The overlay under the pointer takes the keys first.
-fn home(app: &AppHandle) -> Option<Screen> {
+pub(crate) fn home(app: &AppHandle) -> Option<Screen> {
     monitor(app).as_ref().map(Screen::of)
 }
 
@@ -436,62 +509,6 @@ fn keep(
     Ok(saved.shot.id)
 }
 
-// A capture made while the library stays closed or hidden would end in silence, so the extension's toast shows on the display under the pointer.
-// It takes no focus, so the app just captured keeps it, and a click on it opens the capture in the editor.
-fn toast(app: &AppHandle, shot_id: &str) -> tauri::Result<()> {
-    let Some(screen) = home(app) else {
-        return Ok(());
-    };
-    for (label, existing) in app.webview_windows() {
-        if label.starts_with(TOAST_PREFIX) {
-            existing.destroy().ok();
-        }
-    }
-    let (width, height) = TOAST_SIZE;
-    let size = PhysicalSize::new(
-        (width * screen.scale).round() as u32,
-        (height * screen.scale).round() as u32,
-    );
-    let place = Screen {
-        origin: PhysicalPosition::new(
-            screen.origin.x + (screen.size.width.saturating_sub(size.width) / 2) as i32,
-            screen.origin.y + screen.size.height.saturating_sub(size.height) as i32,
-        ),
-        size,
-        scale: screen.scale,
-    };
-    // GTK keeps a fixed-size window at least as large as it was built, and places it on showing, so the builder gets both.
-    let window = WebviewWindowBuilder::new(
-        app,
-        format!("{TOAST_PREFIX}{shot_id}"),
-        WebviewUrl::App(format!("toast.html?id={shot_id}").into()),
-    )
-    .title("Pointshot")
-    .inner_size(width, height)
-    .position(
-        f64::from(place.origin.x) / screen.scale,
-        f64::from(place.origin.y) / screen.scale,
-    )
-    .transparent(true)
-    .decorations(false)
-    .shadow(false)
-    .always_on_top(true)
-    .visible_on_all_workspaces(true)
-    .skip_taskbar(true)
-    .resizable(false)
-    .focused(false)
-    .focusable(false)
-    .visible(false)
-    .build()?;
-    platform::place(&window, &place)?;
-    window.show()?;
-    tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(TOAST_FOR).await;
-        window.destroy().ok();
-    });
-    Ok(())
-}
-
 // The overlay starts pinned to the mode, as the extension's commands start its picker.
 pub async fn start(app: AppHandle, mode: String) {
     let stage = app.state::<Stage>();
@@ -512,6 +529,7 @@ pub async fn start(app: AppHandle, mode: String) {
     main.iter().for_each(|main| {
         main.hide().ok();
     });
+    crate::toast::hide(&app);
     let popup = app
         .get_webview_window(POPUP)
         .filter(|popup| popup.is_visible().unwrap_or(false));
@@ -530,7 +548,7 @@ pub async fn start(app: AppHandle, mode: String) {
     }
     match (shown, captured) {
         (false, Ok(Some(id))) => {
-            toast(&app, &id).ok();
+            crate::toast::show(&app, &id).ok();
         }
         (true, Ok(Some(id))) => {
             main.iter().for_each(|main| {
@@ -624,6 +642,69 @@ pub fn focus(window: WebviewWindow, stage: State<'_, Stage>) -> Result<(), Strin
 #[tauri::command]
 pub fn cancel(stage: State<'_, Stage>) {
     stage.end(None);
+}
+
+// An overlay that loads after the session event went out asks for it instead.
+#[tauri::command]
+pub fn overlay_state(stage: State<'_, Stage>) -> Option<SessionPayload> {
+    locked(&stage.session_state).clone()
+}
+
+// Only ScreenCaptureKit leaves the overlays out of a live capture, so elsewhere the loupe shows nothing.
+#[cfg(not(target_os = "macos"))]
+#[tauri::command]
+pub async fn sample_loupe(
+    _window: WebviewWindow,
+    _picker: State<'_, Picker>,
+    _stage: State<'_, Stage>,
+    _x: f64,
+    _y: f64,
+    _size: u32,
+) -> Result<Option<LoupePatch>, String> {
+    Ok(None)
+}
+
+// A square of CSS points centred on the pointer, from the frozen backdrop when there is one.
+#[cfg(target_os = "macos")]
+#[tauri::command]
+pub async fn sample_loupe(
+    window: WebviewWindow,
+    picker: State<'_, Picker>,
+    stage: State<'_, Stage>,
+    x: f64,
+    y: f64,
+    size: u32,
+) -> Result<Option<LoupePatch>, String> {
+    let screen = stage.screen(window.label())?;
+    let side = f64::from(size.clamp(5, 31));
+    let frame = screen.reframe(
+        Frame {
+            x: x - side / 2.,
+            y: y - side / 2.,
+            width: side,
+            height: side,
+        },
+        |point| screen.native(point),
+    );
+    let frozen = window.state::<FreezeBuffer>().crop(frame);
+    let captured = match frozen {
+        Some(captured) => captured,
+        None => {
+            picker
+                .capture(CaptureRequest {
+                    frame,
+                    window_id: None,
+                })
+                .await
+        }
+    }
+    .map_err(|error| format!("{error:#}"))?;
+    let (width, height) = captured.image.dimensions();
+    Ok(Some(LoupePatch {
+        width,
+        height,
+        rgba: captured.image.into_raw(),
+    }))
 }
 
 #[cfg(test)]

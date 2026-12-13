@@ -1,6 +1,6 @@
 use crate::capture::{CaptureRequest, CapturedImage, DisplaySlice};
 use crate::picker::Source;
-use crate::platform::Key;
+use crate::platform::{Key, Modifiers};
 use crate::tree::{Frame, Point, Tree};
 use std::cell::{Cell, RefCell};
 use tauri::{AppHandle, Emitter, WebviewWindow};
@@ -16,13 +16,14 @@ use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTreeWalker,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VIRTUAL_KEY, VK_DOWN, VK_ESCAPE, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT,
-    VK_LWIN, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_UP,
+    GetAsyncKeyState, VIRTUAL_KEY, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LCONTROL, VK_LEFT, VK_LMENU,
+    VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN,
+    VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GW_HWNDNEXT, GetTopWindow, GetWindow, GetWindowRect, GetWindowThreadProcessId,
     HC_ACTION, HHOOK, IsWindowVisible, KBDLLHOOKSTRUCT, SetWindowsHookExW, UnhookWindowsHookEx,
-    WH_KEYBOARD_LL, WM_KEYDOWN, WM_SYSKEYDOWN,
+    WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 // A low-level hook runs on the thread that installed it, the main thread, and as a plain function reaches the overlay only through a static.
@@ -159,6 +160,22 @@ pub fn overlay(window: &WebviewWindow) -> tauri::Result<()> {
     window.set_focusable(false)
 }
 
+pub fn floating(window: &WebviewWindow) -> tauri::Result<()> {
+    window.set_focusable(false)
+}
+
+fn any_held(keys: [VIRTUAL_KEY; 2]) -> bool {
+    keys.iter()
+        .any(|key| unsafe { GetAsyncKeyState(key.0.into()) } < 0)
+}
+
+pub fn modifiers() -> Modifiers {
+    Modifiers {
+        shift: any_held([VK_LSHIFT, VK_RSHIFT]),
+        command: any_held([VK_LCONTROL, VK_RCONTROL]),
+    }
+}
+
 pub fn focus(window: &WebviewWindow) -> tauri::Result<()> {
     let target = window.clone();
     window.run_on_main_thread(move || KEYS.set(Some(target)))
@@ -180,16 +197,42 @@ pub fn ungrab(app: &AppHandle) -> tauri::Result<()> {
     })
 }
 
-// The overlay acts on the arrows, Enter and Escape, so the app underneath never sees them. Shift and Control pass through, and reach the overlay only for its mode.
+// The overlay takes every key but the modifiers, so stray keystrokes never reach the app underneath. Modifiers and Alt+Tab pass through, and Shift and Control reach the overlay for its mode.
 unsafe extern "system" fn hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    let forwarded = match u32::try_from(code) {
-        Ok(HC_ACTION) => forward(wparam, unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) }),
-        _ => None,
+    let pass = || unsafe { CallNextHookEx(None, code, wparam, lparam) };
+    let Ok(HC_ACTION) = u32::try_from(code) else {
+        return pass();
     };
-    match forwarded {
-        Some("Shift" | "Control") | None => unsafe { CallNextHookEx(None, code, wparam, lparam) },
-        Some(_) => LRESULT(1),
+    if !matches!(
+        u32::try_from(wparam.0),
+        Ok(WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP)
+    ) {
+        return pass();
     }
+    let event = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
+    forward(wparam, event);
+    let key = u16::try_from(event.vkCode).map_or(VIRTUAL_KEY(0), VIRTUAL_KEY);
+    match passes(key) {
+        true => pass(),
+        false => LRESULT(1),
+    }
+}
+
+fn passes(key: VIRTUAL_KEY) -> bool {
+    const MODIFIERS: [VIRTUAL_KEY; 11] = [
+        VK_SHIFT,
+        VK_LSHIFT,
+        VK_RSHIFT,
+        VK_CONTROL,
+        VK_LCONTROL,
+        VK_RCONTROL,
+        VK_MENU,
+        VK_LMENU,
+        VK_RMENU,
+        VK_LWIN,
+        VK_RWIN,
+    ];
+    MODIFIERS.contains(&key) || (key == VK_TAB && any_held([VK_LMENU, VK_RMENU]))
 }
 
 fn forward(
@@ -240,6 +283,11 @@ fn named(key: VIRTUAL_KEY) -> Option<(&'static str, &'static str)> {
         VK_RIGHT => Some(("ArrowRight", "ArrowRight")),
         VK_RETURN => Some(("Enter", "Enter")),
         VK_ESCAPE => Some(("Escape", "Escape")),
+        VK_SPACE => Some((" ", "Space")),
+        VIRTUAL_KEY(0x31) => Some(("1", "Digit1")),
+        VIRTUAL_KEY(0x32) => Some(("2", "Digit2")),
+        VIRTUAL_KEY(0x33) => Some(("3", "Digit3")),
+        VIRTUAL_KEY(0x34) => Some(("4", "Digit4")),
         VK_LSHIFT => Some(("Shift", "ShiftLeft")),
         VK_RSHIFT => Some(("Shift", "ShiftRight")),
         VK_LCONTROL => Some(("Control", "ControlLeft")),

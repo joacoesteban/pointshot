@@ -12,6 +12,7 @@ mod popup;
 mod shortcut;
 mod stage;
 mod store;
+mod toast;
 mod tray;
 mod tree;
 mod window;
@@ -77,6 +78,7 @@ fn main() {
         .manage(capture::FreezeBuffer::default())
         .manage(shortcut::Hotkey::default())
         .manage(window::MainState::default())
+        .manage(toast::ToastState::default())
         .setup(|app| {
             let config = Config::for_app(app.handle())?;
             let shortcuts = config.shortcuts();
@@ -86,6 +88,11 @@ fn main() {
                 .restore(app.handle(), &shortcuts);
             tray::setup(app.handle())?;
             platform::watch_layout(app.handle());
+            platform::watch_screens(app.handle());
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                handle.state::<Stage>().warm(&handle);
+            });
             let background =
                 std::env::args().any(|arg| arg == BACKGROUND_ARG) && platform::tray_supported();
             if background {
@@ -110,6 +117,15 @@ fn main() {
             stage::pick,
             stage::focus,
             stage::cancel,
+            stage::overlay_state,
+            stage::sample_loupe,
+            toast::toast_current,
+            toast::toast_hover,
+            toast::toast_dismiss,
+            toast::toast_copy,
+            toast::toast_save,
+            toast::toast_drag,
+            toast::pin_shot,
             clipboard::copy,
             clipboard::copy_text,
             config::storage_get,
@@ -147,6 +163,7 @@ fn main() {
                 api.prevent_exit();
             }
             RunEvent::Exit => {
+                app.state::<Stage>().destroy_all(app);
                 tauri::async_runtime::block_on(app.state::<Picker>().finish(None, false));
             }
             #[cfg(target_os = "macos")]

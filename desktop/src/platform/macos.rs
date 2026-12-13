@@ -1,8 +1,8 @@
 use crate::capture::{CaptureRequest, CapturedImage, DisplaySlice};
 use crate::permissions::{Permission, Permissions};
 use crate::picker::{Picker, Source};
-use crate::platform::Key;
 use crate::platform::macos_capture;
+use crate::platform::{Key, Modifiers};
 use crate::shortcut::Hotkey;
 use crate::stage::{Screen, Stage};
 use crate::tree::{Bounds, Frame, Point, Step, Tree};
@@ -27,9 +27,13 @@ use core_graphics::window::{
     kCGWindowListOptionOnScreenOnly, kCGWindowNumber, kCGWindowOwnerPID,
 };
 use objc2::rc::Retained;
-use objc2::runtime::NSObjectProtocol;
-use objc2::{MainThreadMarker, msg_send, sel};
-use objc2_app_kit::{NSApplication, NSRunningApplication, NSWindow, NSWindowCollectionBehavior};
+use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
+use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2_app_kit::{
+    NSApplication, NSDragOperation, NSDraggingContext, NSDraggingItem, NSDraggingSession,
+    NSDraggingSource, NSImage, NSRunningApplication, NSWindow, NSWindowCollectionBehavior,
+};
+use objc2_foundation::{NSArray, NSPoint, NSRect, NSSize, NSString, NSURL};
 use serde::Serialize;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashSet, VecDeque};
@@ -87,6 +91,43 @@ const TAPPED: [CGEventType; 10] = [
 // The run loop of the session's event tap, which stopping ends the tap.
 static TAP: Mutex<Option<CFRunLoop>> = Mutex::new(None);
 static LAYOUT_APP: OnceLock<AppHandle> = OnceLock::new();
+static SCREENS_APP: OnceLock<AppHandle> = OnceLock::new();
+// kCGEventSourceStateCombinedSessionState.
+const COMBINED_SESSION_STATE: i32 = 0;
+// The longer side of the image under the pointer while a capture is dragged out, in points.
+const DRAG_PREVIEW: f64 = 120.;
+
+thread_local! {
+    // AppKit holds the dragging source weakly, so the latest one lives here until the next drag.
+    static DRAG_SOURCE: RefCell<Option<Retained<DragSource>>> = const { RefCell::new(None) };
+}
+
+define_class!(
+    // SAFETY: NSObject has no subclassing requirements, and DragSource does not implement Drop.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    struct DragSource;
+
+    unsafe impl NSObjectProtocol for DragSource {}
+
+    unsafe impl NSDraggingSource for DragSource {
+        #[unsafe(method(draggingSession:sourceOperationMaskForDraggingContext:))]
+        fn source_operation_mask(
+            &self,
+            _session: &NSDraggingSession,
+            _context: NSDraggingContext,
+        ) -> NSDragOperation {
+            NSDragOperation::Copy
+        }
+    }
+);
+
+impl DragSource {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(());
+        unsafe { msg_send![super(this), init] }
+    }
+}
 
 // Carbon UnicodeUtilities constants (kUCKeyActionDisplay, kUCKeyTranslateNoDeadKeysMask, shiftKey >> 8)
 // and CFNotificationSuspensionBehaviorCoalesce.
@@ -199,6 +240,7 @@ unsafe extern "C" {
     fn CGPreflightScreenCaptureAccess() -> bool;
     fn CGRequestScreenCaptureAccess() -> bool;
     fn CGEventTapEnable(tap: CFMachPortRef, enable: bool);
+    fn CGEventSourceFlagsState(state_id: i32) -> u64;
 }
 
 #[link(name = "Carbon", kind = "framework")]
@@ -226,6 +268,7 @@ unsafe extern "C" {
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
     fn CFNotificationCenterGetDistributedCenter() -> *mut c_void;
+    fn CFNotificationCenterGetLocalCenter() -> *mut c_void;
     fn CFNotificationCenterAddObserver(
         center: *mut c_void,
         observer: *const c_void,
@@ -1062,6 +1105,46 @@ pub fn watch_layout(app: &AppHandle) {
     }
 }
 
+extern "C" fn screens_changed(
+    _: *mut c_void,
+    _: *mut c_void,
+    _: CFStringRef,
+    _: *const c_void,
+    _: CFDictionaryRef,
+) {
+    if let Some(app) = SCREENS_APP.get().cloned() {
+        tauri::async_runtime::spawn(async move {
+            app.state::<Stage>().warm(&app);
+        });
+    }
+}
+
+// Displays added, removed or rearranged get their overlays ready before the next capture.
+pub fn watch_screens(app: &AppHandle) {
+    if SCREENS_APP.set(app.clone()).is_ok() {
+        let name =
+            CFString::from_static_string("NSApplicationDidChangeScreenParametersNotification");
+        unsafe {
+            CFNotificationCenterAddObserver(
+                CFNotificationCenterGetLocalCenter(),
+                (&raw const SCREENS_APP).cast(),
+                screens_changed,
+                name.as_concrete_TypeRef(),
+                std::ptr::null(),
+                COALESCE,
+            );
+        }
+    }
+}
+
+pub fn modifiers() -> Modifiers {
+    let flags = unsafe { CGEventSourceFlagsState(COMBINED_SESSION_STATE) };
+    Modifiers {
+        shift: flags & CGEventFlags::CGEventFlagShift.bits() != 0,
+        command: flags & CGEventFlags::CGEventFlagCommand.bits() != 0,
+    }
+}
+
 fn native(
     window: &WebviewWindow,
     task: impl FnOnce(&NSWindow) + Send + 'static,
@@ -1099,6 +1182,73 @@ pub fn overlay(window: &WebviewWindow) -> tauri::Result<()> {
     })
 }
 
+// Like an overlay, a toast or a pinned capture never activates Pointshot, but it takes its own hover, clicks and drags.
+pub fn floating(window: &WebviewWindow) -> tauri::Result<()> {
+    native(window, |window| {
+        if window.respondsToSelector(sel!(_setPreventsActivation:)) {
+            let () = unsafe { msg_send![window, _setPreventsActivation: true] };
+        }
+        window.setCollectionBehavior(
+            NSWindowCollectionBehavior::CanJoinAllSpaces
+                | NSWindowCollectionBehavior::FullScreenAuxiliary,
+        );
+        window.setLevel(OVER_MENU_BAR);
+    })
+}
+
+// Drags the file out of the window as Finder would, from the mouse-down that started it.
+pub fn start_drag(window: &WebviewWindow, path: &std::path::Path) -> Result<(), String> {
+    let path = path.to_string_lossy().into_owned();
+    let target = window.clone();
+    on_main(window.app_handle(), move || {
+        let mtm = MainThreadMarker::new().ok_or("not on the main thread")?;
+        let native = target.ns_window().map_err(|error| error.to_string())?;
+        let ns_window = unsafe { &*native.cast::<NSWindow>() };
+        let view = ns_window
+            .contentView()
+            .ok_or("the window has no content view")?;
+        let event = NSApplication::sharedApplication(mtm)
+            .currentEvent()
+            .ok_or("no active pointer event for drag")?;
+        let path = NSString::from_str(&path);
+        let url = NSURL::fileURLWithPath(&path);
+        let item = NSDraggingItem::initWithPasteboardWriter(
+            NSDraggingItem::alloc(),
+            ProtocolObject::from_ref(&*url),
+        );
+        let image = NSImage::initWithContentsOfFile(NSImage::alloc(), &path);
+        let size = image
+            .as_deref()
+            .map_or(NSSize::new(DRAG_PREVIEW, DRAG_PREVIEW), |image| {
+                let NSSize { width, height } = image.size();
+                let fit = (DRAG_PREVIEW / width.max(height).max(1.)).min(1.);
+                let size = NSSize::new((width * fit).max(1.), (height * fit).max(1.));
+                image.setSize(size);
+                size
+            });
+        let NSPoint { x, y } = view.convertPoint_fromView(event.locationInWindow(), None);
+        let frame = NSRect::new(
+            NSPoint::new(x - size.width / 2., y - size.height / 2.),
+            size,
+        );
+        unsafe {
+            item.setDraggingFrame_contents(
+                frame,
+                image.as_deref().map(|image| image as &AnyObject),
+            );
+        }
+        let source = DragSource::new(mtm);
+        view.beginDraggingSessionWithItems_event_source(
+            &NSArray::from_retained_slice(&[item]),
+            &event,
+            ProtocolObject::from_ref(&*source),
+        );
+        DRAG_SOURCE.set(Some(source));
+        Ok(())
+    })
+    .ok_or_else(|| "the main thread is gone".to_owned())?
+}
+
 // The library's or the popup's Capture button leaves Pointshot active, which would show the app the user was in inactive in the capture.
 // WebKit tracks the mouse only in the key window of the active app, so the overlay takes its input from a session event tap instead, which the Accessibility permission allows.
 // Hover moves aim straight in Rust through a coalesced watch channel so they never flood the webview with evaluateJavaScript.
@@ -1112,7 +1262,7 @@ pub fn grab(app: &AppHandle, warm_up: bool) -> tauri::Result<()> {
             .for_each(|application| application.deactivate());
     })?;
     let (aim_tx, mut aim_rx) = watch::channel::<Option<Point>>(None);
-    let (drag_tx, mut drag_rx) = watch::channel::<Option<(String, Point)>>(None);
+    let (move_tx, mut move_rx) = watch::channel::<Option<(String, Point)>>(None);
     let aim_app = app.clone();
     tauri::async_runtime::spawn(async move {
         let mut reaim_at = warm_up.then(|| Instant::now() + REAIM_DELAY);
@@ -1152,13 +1302,13 @@ pub fn grab(app: &AppHandle, warm_up: bool) -> tauri::Result<()> {
             }
         }
     });
-    let drag_app = app.clone();
+    let move_app = app.clone();
     tauri::async_runtime::spawn(async move {
-        while drag_rx.changed().await.is_ok() {
-            let Some((label, Point { x, y })) = drag_rx.borrow_and_update().clone() else {
+        while move_rx.changed().await.is_ok() {
+            let Some((label, Point { x, y })) = move_rx.borrow_and_update().clone() else {
                 continue;
             };
-            drag_app
+            move_app
                 .emit_to(
                     label,
                     "pointer",
@@ -1185,7 +1335,7 @@ pub fn grab(app: &AppHandle, warm_up: bool) -> tauri::Result<()> {
                 CGEventTapPlacement::HeadInsertEventTap,
                 CGEventTapOptions::Default,
                 TAPPED.to_vec(),
-                |_, kind, event| tapped(&app, &port, &aim_tx, &drag_tx, &dragging, kind, event),
+                |_, kind, event| tapped(&app, &port, &aim_tx, &move_tx, &dragging, kind, event),
             )
         };
         let run_loop = CFRunLoop::get_current();
@@ -1227,7 +1377,7 @@ fn tapped(
     app: &AppHandle,
     port: &OnceCell<CFMachPort>,
     aim: &watch::Sender<Option<Point>>,
-    drag: &watch::Sender<Option<(String, Point)>>,
+    moved: &watch::Sender<Option<(String, Point)>>,
     dragging: &Cell<bool>,
     kind: CGEventType,
     event: &CGEvent,
@@ -1240,7 +1390,7 @@ fn tapped(
         CGEventType::KeyDown | CGEventType::KeyUp | CGEventType::FlagsChanged => {
             key(app, kind, event)
         }
-        _ => pointer(app, aim, drag, dragging, kind, event),
+        _ => pointer(app, aim, moved, dragging, kind, event),
     }
 }
 
@@ -1254,20 +1404,28 @@ pub fn cursor(_: &AppHandle) -> Option<Point> {
     Some(Point { x, y })
 }
 
-// The overlay acts on the arrows, Enter and Escape, so the app underneath never sees them. Shift and Command pass through, and reach the overlay only for its mode.
+// The overlay takes every key, so stray keystrokes never reach the app underneath, and acts on the ones it names.
+// Modifier changes and Command+Tab pass through, so the system's modifier state stays true and the user can still switch apps.
 fn key(app: &AppHandle, kind: CGEventType, event: &CGEvent) -> CallbackResult {
-    let Ok(code) =
+    let pass = match kind {
+        CGEventType::FlagsChanged => CallbackResult::Keep,
+        _ => CallbackResult::Drop,
+    };
+    let Ok(keycode) =
         CGKeyCode::try_from(event.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE))
     else {
-        return CallbackResult::Keep;
-    };
-    let Some((key, code)) = named(code) else {
-        return CallbackResult::Keep;
-    };
-    let Some((label, _)) = cursor(app).and_then(|point| app.state::<Stage>().under(point)) else {
-        return CallbackResult::Keep;
+        return pass;
     };
     let flags = event.get_flags();
+    if keycode == KeyCode::TAB && flags.contains(CGEventFlags::CGEventFlagCommand) {
+        return CallbackResult::Keep;
+    }
+    let Some((key, code)) = named(keycode) else {
+        return pass;
+    };
+    let Some((label, _)) = cursor(app).and_then(|point| app.state::<Stage>().under(point)) else {
+        return pass;
+    };
     let down = match (kind, key) {
         (CGEventType::KeyDown, _) => true,
         (CGEventType::FlagsChanged, "Shift") => flags.contains(CGEventFlags::CGEventFlagShift),
@@ -1291,10 +1449,7 @@ fn key(app: &AppHandle, kind: CGEventType, event: &CGEvent) -> CallbackResult {
         },
     )
     .ok();
-    match key {
-        "Shift" | "Meta" => CallbackResult::Keep,
-        _ => CallbackResult::Drop,
-    }
+    pass
 }
 
 fn named(code: CGKeyCode) -> Option<(&'static str, &'static str)> {
@@ -1305,6 +1460,11 @@ fn named(code: CGKeyCode) -> Option<(&'static str, &'static str)> {
         KeyCode::RIGHT_ARROW => Some(("ArrowRight", "ArrowRight")),
         KeyCode::RETURN => Some(("Enter", "Enter")),
         KeyCode::ESCAPE => Some(("Escape", "Escape")),
+        KeyCode::SPACE => Some((" ", "Space")),
+        0x12 => Some(("1", "Digit1")),
+        0x13 => Some(("2", "Digit2")),
+        0x14 => Some(("3", "Digit3")),
+        0x15 => Some(("4", "Digit4")),
         KeyCode::SHIFT => Some(("Shift", "ShiftLeft")),
         KeyCode::RIGHT_SHIFT => Some(("Shift", "ShiftRight")),
         KeyCode::COMMAND => Some(("Meta", "MetaLeft")),
@@ -1313,12 +1473,12 @@ fn named(code: CGKeyCode) -> Option<(&'static str, &'static str)> {
     }
 }
 
-// Mouse moves aim directly in Rust and pass through (WindowServer ignores dropping them for hardware cursors anyway).
-// Clicks and drags are swallowed so the app underneath never reacts, with drags coalesced before reaching the webview.
+// Mouse moves aim directly in Rust and pass through (WindowServer ignores dropping them for hardware cursors anyway), and reach the overlay too for Area mode's loupe.
+// Clicks and drags are swallowed so the app underneath never reacts, with moves and drags coalesced before reaching the webview.
 fn pointer(
     app: &AppHandle,
     aim: &watch::Sender<Option<Point>>,
-    drag: &watch::Sender<Option<(String, Point)>>,
+    moved: &watch::Sender<Option<(String, Point)>>,
     dragging: &Cell<bool>,
     kind: CGEventType,
     event: &CGEvent,
@@ -1328,12 +1488,15 @@ fn pointer(
     match kind {
         CGEventType::MouseMoved => {
             aim.send_replace(Some(point));
+            if let Some(target) = app.state::<Stage>().under(point) {
+                moved.send_replace(Some(target));
+            }
             CallbackResult::Keep
         }
         CGEventType::LeftMouseDragged | CGEventType::RightMouseDragged => {
             if let Some(target) = app.state::<Stage>().under(point) {
                 dragging.set(true);
-                drag.send_replace(Some(target));
+                moved.send_replace(Some(target));
             }
             CallbackResult::Drop
         }
@@ -1347,7 +1510,7 @@ fn pointer(
             };
             if let Some((label, Point { x, y })) = app.state::<Stage>().under(point) {
                 if matches!(kind, CGEventType::LeftMouseUp | CGEventType::RightMouseUp) {
-                    drag.send_replace(None);
+                    moved.send_replace(None);
                     if dragging.replace(false) {
                         app.emit_to(
                             &label,
