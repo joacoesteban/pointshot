@@ -215,6 +215,16 @@ impl Accessibility {
 
     pub fn release(&self) {}
 
+    pub fn clear_cache(&self) {}
+
+    pub fn prepare(&self) -> bool {
+        false
+    }
+
+    pub fn take_newly_exposed(&self) -> bool {
+        false
+    }
+
     fn screen(&self) -> anyhow::Result<&Screen> {
         self.x11
             .setup()

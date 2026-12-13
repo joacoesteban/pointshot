@@ -160,10 +160,11 @@ impl Stage {
         home: Option<Screen>,
         mode: &str,
         freeze_nonce: Option<&str>,
+        warm_up: bool,
     ) -> tauri::Result<()> {
         *locked(&self.screens) = screens.clone();
         *locked(&self.aimed) = None;
-        platform::grab(app)?;
+        platform::grab(app, warm_up)?;
         let overlays = screens
             .iter()
             .map(|(label, screen)| {
@@ -258,6 +259,7 @@ impl Stage {
         hid_window: bool,
     ) -> anyhow::Result<Option<String>> {
         picker.connect().await?;
+        let warm_up = picker.prepare().await;
         let screens: HashMap<String, Screen> = app
             .available_monitors()?
             .iter()
@@ -286,7 +288,14 @@ impl Stage {
         };
         let (ending, ended) = oneshot::channel();
         *locked(&self.ending) = Some(ending);
-        self.open(app, screens, home(app), mode, freeze_nonce.as_deref())?;
+        self.open(
+            app,
+            screens,
+            home(app),
+            mode,
+            freeze_nonce.as_deref(),
+            warm_up,
+        )?;
         let picked = ended.await.ok().flatten();
         let frozen =
             picked.and_then(|Picked { frame, .. }| app.state::<FreezeBuffer>().crop(frame));
@@ -568,7 +577,8 @@ pub async fn aim(
     let screen = stage.screen(window.label())?;
     let aimed = picker
         .step(Step::Point(screen.native(Point { x, y })))
-        .await;
+        .await
+        .aimed;
     stage.show(&app, aimed).map_err(|error| error.to_string())
 }
 
@@ -585,7 +595,7 @@ pub async fn walk(
         Walk::Previous => Step::Previous,
         Walk::Next => Step::Next,
     };
-    let aimed = picker.step(step).await;
+    let aimed = picker.step(step).await.aimed;
     stage.show(&app, aimed).map_err(|error| error.to_string())
 }
 
