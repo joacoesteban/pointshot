@@ -30,7 +30,7 @@ fn main() {
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             let app = app.clone();
             tauri::async_runtime::spawn(async move {
-                window::open_main(&app, Some("library"), None).ok();
+                window::open_main(&app, None, None).ok();
             });
         }))
         .plugin(tauri_plugin_autostart::init(
@@ -61,10 +61,11 @@ fn main() {
                 })
                 .build(),
         )
-        .register_uri_scheme_protocol(store::SCHEME, |ctx, request| {
-            ctx.app_handle()
-                .state::<ShotStore>()
-                .protocol_response(&request)
+        .register_asynchronous_uri_scheme_protocol(store::SCHEME, |ctx, request, responder| {
+            let app = ctx.app_handle().clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                responder.respond(app.state::<ShotStore>().protocol_response(&request));
+            });
         })
         .manage(Picker::spawn())
         .manage(Stage::default())
@@ -84,7 +85,7 @@ fn main() {
             if background {
                 window::sync_activation_policy(app.handle());
             } else {
-                window::open_main(app.handle(), Some("library"), None)?;
+                window::open_main(app.handle(), None, None)?;
             }
             Ok(())
         })
@@ -142,7 +143,7 @@ fn main() {
             }
             #[cfg(target_os = "macos")]
             RunEvent::Reopen { .. } => {
-                window::open_main(app, Some("library"), None).ok();
+                window::open_main(app, None, None).ok();
             }
             _ => {}
         });

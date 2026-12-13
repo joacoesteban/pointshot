@@ -404,15 +404,8 @@ pub async fn start(app: AppHandle, mode: String) {
     };
     // Without them the overlay finds nothing and captures come out blank, so the library asks for them instead.
     if !platform::permissions().granted() {
-        window::open_main(
-            &app,
-            Some("library"),
-            Some(Pending {
-                permissions: true,
-                ..Default::default()
-            }),
-        )
-        .ok();
+        window::open_main(&app, None, None).ok();
+        app.emit_to(MAIN, "permissions", ()).ok();
         return;
     }
     let main = app.get_webview_window(MAIN);

@@ -21,7 +21,6 @@ pub struct Pending {
     pub view: Option<String>,
     pub open_shot: Option<OpenShot>,
     pub failed: Option<String>,
-    pub permissions: bool,
 }
 
 impl Pending {
@@ -35,7 +34,6 @@ impl Pending {
         if next.failed.is_some() {
             self.failed = next.failed;
         }
-        self.permissions |= next.permissions;
     }
 }
 
@@ -99,20 +97,14 @@ pub fn open_main(
     if queued.view.is_none() {
         queued.view = view.map(ToOwned::to_owned);
     }
-    let permissions = queued.permissions;
-    let has_pending = queued.view.is_some()
-        || queued.open_shot.is_some()
-        || queued.failed.is_some()
-        || queued.permissions;
+    let has_pending =
+        queued.view.is_some() || queued.open_shot.is_some() || queued.failed.is_some();
     if has_pending {
         app.state::<MainState>().push(queued);
     }
     if let Some(main) = app.get_webview_window(MAIN) {
         if has_pending {
             app.emit_to(MAIN, "pending", ()).ok();
-        }
-        if permissions {
-            app.emit_to(MAIN, "permissions", ()).ok();
         }
         main.unminimize().ok();
         main.show().ok();

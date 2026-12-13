@@ -23,7 +23,6 @@
     readonly view: OptionsView | null
     readonly openShot: OpenShot | null
     readonly failed: string | null
-    readonly permissions: boolean
   }
 
   let opening = $state.raw<Opening | null>(null)
