@@ -94,9 +94,9 @@ impl Session {
 
     // A walk with the arrows outranks the pointer, so a late reaim leaves it be.
     #[cfg(target_os = "macos")]
-    fn reaim(&mut self, point: Point) -> Option<Option<Aimed>> {
+    fn reaim(&mut self, point: Point) -> Option<StepOutcome> {
         match self.active && !self.walked {
-            true => Some(self.step(Step::Point(point)).aimed),
+            true => Some(self.step(Step::Point(point))),
             false => None,
         }
     }
@@ -186,7 +186,7 @@ impl Picker {
     }
 
     #[cfg(target_os = "macos")]
-    pub async fn reaim(&self, point: Point) -> Option<Option<Aimed>> {
+    pub async fn reaim(&self, point: Point) -> Option<StepOutcome> {
         self.run(move |session| session.reaim(point)).await
     }
 

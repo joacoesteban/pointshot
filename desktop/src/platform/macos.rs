@@ -1142,8 +1142,11 @@ pub fn grab(app: &AppHandle, warm_up: bool) -> tauri::Result<()> {
                     let Some(point) = cursor(&aim_app).or(last_point) else {
                         continue;
                     };
-                    if let Some(aimed) = aim_app.state::<Picker>().reaim(point).await {
-                        aim_app.state::<Stage>().show(&aim_app, aimed).ok();
+                    if let Some(outcome) = aim_app.state::<Picker>().reaim(point).await {
+                        aim_app.state::<Stage>().show(&aim_app, outcome.aimed).ok();
+                        if outcome.reaim {
+                            reaim_at = Some(Instant::now() + REAIM_DELAY);
+                        }
                     }
                 }
             }
