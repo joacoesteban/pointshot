@@ -365,6 +365,7 @@ pub async fn show(app: &AppHandle, shot_id: &str) -> tauri::Result<()> {
                     .skip_taskbar(true)
                     .resizable(false)
                     .focused(false)
+                    .accept_first_mouse(true)
                     .visible(false)
                     .build()?;
             crate::platform::floating(&window)?;
@@ -499,6 +500,7 @@ pub async fn pin_shot(app: AppHandle, id: String) -> Result<(), String> {
     .skip_taskbar(true)
     .resizable(true)
     .focused(false)
+    .accept_first_mouse(true)
     .visible(false)
     .build()
     .map_err(failed)?;

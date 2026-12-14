@@ -59,13 +59,6 @@
   }
 </script>
 
-<svelte:window
-  onkeydown={({ key }: KeyboardEvent) => {
-    if (key === 'Escape') {
-      close()
-    }
-  }} />
-
 <div
   use:themeController
   class="pin"
