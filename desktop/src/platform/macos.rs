@@ -75,6 +75,8 @@ const PROBE_DEPTH: usize = 3;
 const PROBE_CHILDREN: usize = 8;
 // About how long Electron takes to build its tree once asked, so a still pointer aims again after it.
 const REAIM_DELAY: Duration = Duration::from_millis(750);
+// AppKit posts NSApplicationDidChangeScreenParametersNotification at refresh rate during HDR headroom ramps, so rapid bursts coalesce into one warm-up.
+const SCREENS_DEBOUNCE: Duration = Duration::from_millis(250);
 // The menu bar sits at kCGMainMenuWindowLevel (24), above Tauri's always-on-top level, so the overlay takes the pop-up menu level.
 const OVER_MENU_BAR: isize = 101;
 // NSFloatingWindowLevel: a pinned capture stays above normal windows but under the menu bar and the Dock.
@@ -95,7 +97,7 @@ const TAPPED: [CGEventType; 10] = [
 // The run loop of the session's event tap, which stopping ends the tap.
 static TAP: Mutex<Option<CFRunLoop>> = Mutex::new(None);
 static LAYOUT_APP: OnceLock<AppHandle> = OnceLock::new();
-static SCREENS_APP: OnceLock<AppHandle> = OnceLock::new();
+static SCREENS_TX: OnceLock<watch::Sender<u64>> = OnceLock::new();
 // kCGEventSourceStateCombinedSessionState.
 const COMBINED_SESSION_STATE: i32 = 0;
 // The longer side of the image under the pointer while a capture is dragged out, in points.
@@ -1114,6 +1116,26 @@ pub fn watch_layout(app: &AppHandle) {
     }
 }
 
+async fn debounce<F, Fut>(mut rx: watch::Receiver<u64>, delay: Duration, mut run: F)
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = ()>,
+{
+    while rx.changed().await.is_ok() {
+        rx.borrow_and_update();
+        loop {
+            match tokio::time::timeout(delay, rx.changed()).await {
+                Ok(Ok(())) => {
+                    rx.borrow_and_update();
+                }
+                Ok(Err(_)) => return,
+                Err(_) => break,
+            }
+        }
+        run().await;
+    }
+}
+
 extern "C" fn screens_changed(
     _: *mut c_void,
     _: *mut c_void,
@@ -1121,22 +1143,28 @@ extern "C" fn screens_changed(
     _: *const c_void,
     _: CFDictionaryRef,
 ) {
-    if let Some(app) = SCREENS_APP.get().cloned() {
-        tauri::async_runtime::spawn(async move {
-            app.state::<Stage>().warm(&app).await;
-        });
+    if let Some(tx) = SCREENS_TX.get() {
+        tx.send_modify(|count| *count = count.wrapping_add(1));
     }
 }
 
 // Displays added, removed or rearranged get their overlays ready before the next capture.
 pub fn watch_screens(app: &AppHandle) {
-    if SCREENS_APP.set(app.clone()).is_ok() {
+    let (tx, rx) = watch::channel(0u64);
+    if SCREENS_TX.set(tx).is_ok() {
+        let app = app.clone();
+        tauri::async_runtime::spawn(debounce(rx, SCREENS_DEBOUNCE, move || {
+            let app = app.clone();
+            async move {
+                app.state::<Stage>().warm(&app).await;
+            }
+        }));
         let name =
             CFString::from_static_string("NSApplicationDidChangeScreenParametersNotification");
         unsafe {
             CFNotificationCenterAddObserver(
                 CFNotificationCenterGetLocalCenter(),
-                (&raw const SCREENS_APP).cast(),
+                (&raw const SCREENS_TX).cast(),
                 screens_changed,
                 name.as_concrete_TypeRef(),
                 std::ptr::null(),
@@ -1377,7 +1405,7 @@ pub fn grab(app: &AppHandle, warm_up: bool) -> tauri::Result<()> {
     let (started, start) = mpsc::channel();
     std::thread::spawn(move || {
         let port = OnceCell::new();
-        let dragging = Cell::new(false);
+        let state = TapState::default();
         // SAFETY: `tap` lives on this thread for the duration of `CFRunLoop::run_current()` and is dropped before returning.
         let tap = unsafe {
             CGEventTap::new_unchecked(
@@ -1385,7 +1413,7 @@ pub fn grab(app: &AppHandle, warm_up: bool) -> tauri::Result<()> {
                 CGEventTapPlacement::HeadInsertEventTap,
                 CGEventTapOptions::Default,
                 TAPPED.to_vec(),
-                |_, kind, event| tapped(&app, &port, &aim_tx, &move_tx, &dragging, kind, event),
+                |_, kind, event| tapped(&app, &port, &aim_tx, &move_tx, &state, kind, event),
             )
         };
         let run_loop = CFRunLoop::get_current();
@@ -1423,12 +1451,54 @@ fn enable(port: &CFMachPort, enabled: bool) {
     unsafe { CGEventTapEnable(port.as_concrete_TypeRef(), enabled) };
 }
 
+#[derive(Default)]
+struct TapState {
+    dragging: Cell<bool>,
+    swallowed: SwallowedKeys,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyDisposition {
+    Pass,
+    Drop,
+    Forward,
+}
+
+#[derive(Default)]
+struct SwallowedKeys(RefCell<HashSet<CGKeyCode>>);
+
+impl SwallowedKeys {
+    // Only drops a KeyUp whose matching KeyDown was swallowed during this session.
+    // A key already held when the tap started—such as the capture shortcut itself—must pass its KeyUp through
+    // so Carbon's RegisterEventHotKey sees the release and does not suppress the next shortcut press.
+    fn decide(&self, kind: CGEventType, keycode: CGKeyCode, autorepeat: bool) -> KeyDisposition {
+        match kind {
+            CGEventType::FlagsChanged => KeyDisposition::Pass,
+            CGEventType::KeyDown => {
+                if !autorepeat {
+                    self.0.borrow_mut().insert(keycode);
+                    return KeyDisposition::Forward;
+                }
+                match self.0.borrow().contains(&keycode) {
+                    true => KeyDisposition::Forward,
+                    false => KeyDisposition::Drop,
+                }
+            }
+            CGEventType::KeyUp => match self.0.borrow_mut().remove(&keycode) {
+                true => KeyDisposition::Forward,
+                false => KeyDisposition::Pass,
+            },
+            _ => KeyDisposition::Drop,
+        }
+    }
+}
+
 fn tapped(
     app: &AppHandle,
     port: &OnceCell<CFMachPort>,
     aim: &watch::Sender<Option<Point>>,
     moved: &watch::Sender<Option<(String, Point)>>,
-    dragging: &Cell<bool>,
+    state: &TapState,
     kind: CGEventType,
     event: &CGEvent,
 ) -> CallbackResult {
@@ -1438,9 +1508,9 @@ fn tapped(
             CallbackResult::Keep
         }
         CGEventType::KeyDown | CGEventType::KeyUp | CGEventType::FlagsChanged => {
-            key(app, kind, event)
+            key(app, &state.swallowed, kind, event)
         }
-        _ => pointer(app, aim, moved, dragging, kind, event),
+        _ => pointer(app, aim, moved, &state.dragging, kind, event),
     }
 }
 
@@ -1454,22 +1524,33 @@ pub fn cursor(_: &AppHandle) -> Option<Point> {
     Some(Point { x, y })
 }
 
-// The overlay takes every key, so stray keystrokes never reach the app underneath, and acts on the ones it names.
-// Modifier changes and Command+Tab pass through, so the system's modifier state stays true and the user can still switch apps.
-fn key(app: &AppHandle, kind: CGEventType, event: &CGEvent) -> CallbackResult {
-    let pass = match kind {
-        CGEventType::FlagsChanged => CallbackResult::Keep,
-        _ => CallbackResult::Drop,
-    };
+// The overlay takes every key pressed during the session, so stray keystrokes never reach the app underneath, and acts on the ones it names.
+// Modifier changes, Command+Tab, and releases of keys already held when the session opened (like the capture shortcut itself) pass through.
+fn key(
+    app: &AppHandle,
+    swallowed: &SwallowedKeys,
+    kind: CGEventType,
+    event: &CGEvent,
+) -> CallbackResult {
     let Ok(keycode) =
         CGKeyCode::try_from(event.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE))
     else {
-        return pass;
+        return match kind {
+            CGEventType::FlagsChanged | CGEventType::KeyUp => CallbackResult::Keep,
+            _ => CallbackResult::Drop,
+        };
     };
     let flags = event.get_flags();
     if keycode == KeyCode::TAB && flags.contains(CGEventFlags::CGEventFlagCommand) {
         return CallbackResult::Keep;
     }
+    let autorepeat = event.get_integer_value_field(EventField::KEYBOARD_EVENT_AUTOREPEAT) != 0;
+    let pass = match (kind, swallowed.decide(kind, keycode, autorepeat)) {
+        (CGEventType::FlagsChanged, _) => CallbackResult::Keep,
+        (_, KeyDisposition::Pass) => return CallbackResult::Keep,
+        (_, KeyDisposition::Drop) => return CallbackResult::Drop,
+        (_, KeyDisposition::Forward) => CallbackResult::Drop,
+    };
     let Some((key, code)) = named(keycode) else {
         return pass;
     };
@@ -1901,5 +1982,82 @@ mod tests {
                 assert_eq!(logical_for_layout(physical_for_layout(code)), code);
             }
         }
+    }
+
+    #[test]
+    fn swallowed_keys_passes_pre_session_keyup_and_drops_in_session_keys() {
+        let swallowed = SwallowedKeys::default();
+        // A shortcut key already held before the tap starts must pass its release through to Carbon.
+        assert_eq!(
+            swallowed.decide(CGEventType::KeyUp, 0x13, false),
+            KeyDisposition::Pass
+        );
+        // Holding that pre-session key into autorepeat drops repeats without claiming its release.
+        assert_eq!(
+            swallowed.decide(CGEventType::KeyDown, 0x01, true),
+            KeyDisposition::Drop
+        );
+        assert_eq!(
+            swallowed.decide(CGEventType::KeyUp, 0x01, false),
+            KeyDisposition::Pass
+        );
+        // A fresh key pressed during the session is forwarded and swallowed on down, repeat, and up.
+        assert_eq!(
+            swallowed.decide(CGEventType::KeyDown, KeyCode::UP_ARROW, false),
+            KeyDisposition::Forward
+        );
+        assert_eq!(
+            swallowed.decide(CGEventType::KeyDown, KeyCode::UP_ARROW, true),
+            KeyDisposition::Forward
+        );
+        assert_eq!(
+            swallowed.decide(CGEventType::KeyUp, KeyCode::UP_ARROW, false),
+            KeyDisposition::Forward
+        );
+        // A stray second release after the key is no longer tracked passes through.
+        assert_eq!(
+            swallowed.decide(CGEventType::KeyUp, KeyCode::UP_ARROW, false),
+            KeyDisposition::Pass
+        );
+        // Modifier changes always pass through.
+        assert_eq!(
+            swallowed.decide(CGEventType::FlagsChanged, KeyCode::SHIFT, false),
+            KeyDisposition::Pass
+        );
+    }
+
+    #[test]
+    fn debounce_coalesces_burst_into_single_run() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        tauri::async_runtime::block_on(async {
+            let (tx, rx) = watch::channel(0u64);
+            let runs = Arc::new(AtomicUsize::new(0));
+            let runs_ref = Arc::clone(&runs);
+            let task =
+                tauri::async_runtime::spawn(debounce(rx, Duration::from_millis(30), move || {
+                    let runs = Arc::clone(&runs_ref);
+                    async move {
+                        runs.fetch_add(1, Ordering::SeqCst);
+                    }
+                }));
+
+            // Rapid burst within the debounce window should coalesce into one run.
+            for _ in 0..10 {
+                tx.send_modify(|count| *count = count.wrapping_add(1));
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(70)).await;
+            assert_eq!(runs.load(Ordering::SeqCst), 1);
+
+            // A subsequent quiet notification triggers another run.
+            tx.send_modify(|count| *count = count.wrapping_add(1));
+            tokio::time::sleep(Duration::from_millis(70)).await;
+            assert_eq!(runs.load(Ordering::SeqCst), 2);
+
+            drop(tx);
+            task.await.unwrap();
+        });
     }
 }
