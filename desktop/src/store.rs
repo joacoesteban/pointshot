@@ -292,6 +292,11 @@ impl ShotStore {
         Ok(removed)
     }
 
+    pub fn full_path(&self, id: &str) -> Option<PathBuf> {
+        let path = self.file(id, "png");
+        (is_valid_id(id) && path.is_file()).then_some(path)
+    }
+
     // Shots saved without a thumbnail fall back to their full image.
     pub fn read_asset(&self, kind: &str, id: &str) -> Option<(Vec<u8>, &'static str)> {
         let read = |extension: &str, content_type: &'static str| {

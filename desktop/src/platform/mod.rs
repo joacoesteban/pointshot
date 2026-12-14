@@ -8,16 +8,50 @@ mod macos_capture;
 mod windows;
 
 #[cfg(target_os = "linux")]
-pub use linux::{Accessibility, focus, tray_supported, ungrab};
+pub use linux::{Accessibility, floating, focus, tray_supported, ungrab};
 #[cfg(target_os = "macos")]
 pub use macos::{
-    Accessibility, cursor, grab, grant, logical_code, offstage_delay, overlay, permissions,
-    physical_code, pixels_per_unit, place, ungrab, watch_layout,
+    Accessibility, capture_loupe, cursor, floating, grab, grant, logical_code, modifiers,
+    offstage_delay, overlay, permissions, physical_code, pin_window, pixels_per_unit, place,
+    reposition, start_drag, ungrab, watch_layout, watch_screens,
 };
 #[cfg(target_os = "macos")]
 pub use macos_capture::write_clipboard_png;
 #[cfg(target_os = "windows")]
-pub use windows::{Accessibility, focus, grab, overlay, ungrab};
+pub use windows::{Accessibility, floating, focus, grab, modifiers, overlay, ungrab};
+
+// The modifiers held when a session starts, so the overlay opens in the mode they pick.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct Modifiers {
+    pub shift: bool,
+    pub command: bool,
+}
+
+#[cfg(target_os = "linux")]
+pub fn modifiers() -> Modifiers {
+    Modifiers::default()
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn watch_screens(_: &tauri::AppHandle) {}
+
+// Elsewhere a pinned capture floats as a toast does.
+#[cfg(not(target_os = "macos"))]
+pub fn pin_window(window: &tauri::WebviewWindow) -> tauri::Result<()> {
+    floating(window)
+}
+
+// Without a native drag-out, the file shows in its folder for the user to drag from there.
+#[cfg(not(target_os = "macos"))]
+pub fn start_drag(window: &tauri::WebviewWindow, path: &std::path::Path) -> Result<(), String> {
+    use tauri::Manager;
+    use tauri_plugin_opener::OpenerExt;
+    window
+        .app_handle()
+        .opener()
+        .reveal_item_in_dir(path)
+        .map_err(|error| error.to_string())
+}
 
 #[cfg(not(target_os = "macos"))]
 pub fn cursor(app: &tauri::AppHandle) -> Option<crate::tree::Point> {
@@ -68,6 +102,14 @@ pub fn watch_layout(_: &tauri::AppHandle) {}
 
 #[cfg(not(target_os = "macos"))]
 pub fn place(window: &tauri::WebviewWindow, screen: &crate::stage::Screen) -> tauri::Result<()> {
+    reposition(window, screen)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn reposition(
+    window: &tauri::WebviewWindow,
+    screen: &crate::stage::Screen,
+) -> tauri::Result<()> {
     window.set_position(screen.origin)?;
     window.set_size(screen.size)
 }

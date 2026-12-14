@@ -120,5 +120,38 @@
   },
   "freezeFrameHelp": {
     "message": "Captura una imagen fija al empezar para que menús, tooltips y animaciones queden congelados."
+  },
+  "annotate": {
+    "message": "Anotar"
+  },
+  "save": {
+    "message": "Guardar"
+  },
+  "copy": {
+    "message": "Copiar"
+  },
+  "pin": {
+    "message": "Fijar en pantalla"
+  },
+  "dragFile": {
+    "message": "Arrastrar imagen"
+  },
+  "dismiss": {
+    "message": "Cerrar"
+  },
+  "copied": {
+    "message": "Copiado"
+  },
+  "saved": {
+    "message": "Guardado"
+  },
+  "unpin": {
+    "message": "Cerrar captura fijada"
+  },
+  "showInFolder": {
+    "message": "Mostrar en carpeta"
+  },
+  "hintAreaTools": {
+    "message": "Espacio para mover · ⇧ para cuadrado"
   }
 }
