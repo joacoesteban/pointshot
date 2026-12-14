@@ -106,18 +106,22 @@ impl ToastState {
 
     pub fn set_hovered(&self, hovered: bool) -> Option<u64> {
         let mut inner = self.inner();
-        inner.hovered = hovered;
-        match (hovered, inner.current.is_some()) {
-            (true, _) => {
-                inner.generation += 1;
-                None
-            }
-            (false, true) => {
-                inner.generation += 1;
-                Some(inner.generation)
-            }
-            (false, false) => None,
+        if hovered && inner.hovered && inner.current.is_some() {
+            return None;
         }
+        inner.hovered = hovered;
+        inner.generation += 1;
+        inner.current.is_some().then_some(inner.generation)
+    }
+
+    pub fn leave_if_current(&self, generation: u64) -> Option<u64> {
+        let mut inner = self.inner();
+        if inner.generation == generation && inner.hovered && inner.current.is_some() {
+            inner.hovered = false;
+            inner.generation += 1;
+            return Some(inner.generation);
+        }
+        None
     }
 
     pub fn dismiss(&self) {
@@ -154,16 +158,40 @@ impl ToastState {
 // A pointer resting on the toast holds it, even where the window gets no hover events.
 fn schedule_dismiss(app: AppHandle, generation: u64, delay: Duration) {
     tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(delay).await;
-        let state = app.state::<ToastState>();
-        if state.is_current_generation(generation)
-            && crate::platform::cursor(&app).is_some_and(|point| state.cursor_inside(point))
-        {
-            schedule_dismiss(app.clone(), generation, HOVER_POLL);
+        let mut wait = delay;
+        loop {
+            tokio::time::sleep(wait).await;
+            let state = app.state::<ToastState>();
+            if state.is_current_generation(generation)
+                && crate::platform::cursor(&app).is_some_and(|point| state.cursor_inside(point))
+            {
+                wait = HOVER_POLL;
+                continue;
+            }
+            if state.should_dismiss(generation) {
+                app.get_webview_window(TOAST).map(|window| window.hide());
+            }
             return;
         }
-        if state.should_dismiss(generation) {
-            app.get_webview_window(TOAST).map(|window| window.hide());
+    });
+}
+
+// A non-activating window may deliver pointerenter on click without a matching pointerleave,
+// so poll the pointer while hovered and resume auto-dismiss once it leaves the toast.
+fn watch_hover(app: AppHandle, generation: u64) {
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(HOVER_POLL).await;
+            let state = app.state::<ToastState>();
+            if !state.is_current_generation(generation) {
+                return;
+            }
+            if crate::platform::cursor(&app).is_some_and(|point| !state.cursor_inside(point)) {
+                if let Some(resumed) = state.leave_if_current(generation) {
+                    schedule_dismiss(app, resumed, RESUME_AFTER);
+                }
+                return;
+            }
         }
     });
 }
@@ -371,7 +399,10 @@ pub fn toast_ready(state: State<'_, ToastState>, generation: u64) {
 #[tauri::command]
 pub fn toast_hover(app: AppHandle, state: State<'_, ToastState>, hovered: bool) {
     if let Some(generation) = state.set_hovered(hovered) {
-        schedule_dismiss(app, generation, RESUME_AFTER);
+        match hovered {
+            true => watch_hover(app, generation),
+            false => schedule_dismiss(app, generation, RESUME_AFTER),
+        }
     }
 }
 
@@ -530,9 +561,25 @@ mod tests {
     fn hovering_holds_the_toast() {
         let state = ToastState::default();
         let (generation, presented) = state.present(shot("a"), frame());
+        let held = state.set_hovered(true).unwrap();
+        assert_ne!(generation, held);
         assert_eq!(state.set_hovered(true), None);
         assert!(!state.should_dismiss(generation));
+        assert!(!state.should_dismiss(held));
         assert_eq!(state.current(), Some(presented));
+    }
+
+    #[test]
+    fn cursor_leaving_while_hovered_resumes_dismissal() {
+        let state = ToastState::default();
+        let (generation, _) = state.present(shot("a"), frame());
+        let held = state.set_hovered(true).unwrap();
+        assert_eq!(state.leave_if_current(generation), None);
+        let resumed = state.leave_if_current(held).unwrap();
+        assert_ne!(held, resumed);
+        assert_eq!(state.leave_if_current(held), None);
+        assert!(state.should_dismiss(resumed));
+        assert_eq!(state.current(), None);
     }
 
     #[test]
