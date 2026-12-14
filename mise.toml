@@ -28,6 +28,63 @@ fi
 bunx tauri build "$@"
 '''
 
+[tasks."desktop:build:windows"]
+description = "Cross-compile and bundle the Windows x64 NSIS installer"
+dir = "desktop"
+run = '''
+set -e
+for dir in "$HOME/.local/bin" "$HOME/.cargo/bin" /opt/homebrew/opt/llvm/bin /opt/homebrew/opt/lld/bin /opt/homebrew/opt/rustup/bin /usr/local/opt/llvm/bin /usr/local/opt/lld/bin /usr/local/opt/rustup/bin /opt/homebrew/bin /usr/local/bin; do
+  if [ -d "$dir" ]; then
+    case ":$PATH:" in
+      *":$dir:"*) ;;
+      *) PATH="$PATH:$dir" ;;
+    esac
+  fi
+done
+export PATH
+
+# macOS makensis crashes with std::bad_alloc under the C locale (iconv wchar_t mismatch).
+case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
+  ""|C|POSIX)
+    export LANG="en_US.UTF-8"
+    export LC_ALL="en_US.UTF-8"
+    ;;
+esac
+
+missing=""
+for tool in rustup cargo-xwin llvm-rc llvm-lib lld-link; do
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    missing="$missing $tool"
+  fi
+done
+
+use_default_bundles=1
+for arg in "$@"; do
+  case "$arg" in
+    --bundles|--bundles=*|-b|-b=*|--no-bundle) use_default_bundles=0 ;;
+  esac
+done
+
+if [ "$use_default_bundles" = 1 ] && ! command -v makensis >/dev/null 2>&1; then
+  missing="$missing makensis"
+fi
+
+if [ -n "$missing" ]; then
+  echo "Missing Windows cross-compile tools:$missing" >&2
+  exit 1
+fi
+
+if ! rustup target list --installed | grep -qx x86_64-pc-windows-msvc; then
+  rustup target add x86_64-pc-windows-msvc
+fi
+
+if [ "$use_default_bundles" = 1 ]; then
+  set -- --bundles nsis "$@"
+fi
+
+bunx tauri build --runner cargo-xwin --target x86_64-pc-windows-msvc "$@"
+'''
+
 [tasks."desktop:check"]
 description = "Format check, lint and test the desktop app"
 dir = "desktop"
