@@ -49,22 +49,23 @@
       .otherwise(() => undefined)
   }
 
-  const onpointerdown = ({ target, button }: PointerEvent) => {
+  // Double-click closes on the second mousedown before startDragging() can hand the press to the OS window-move loop.
+  const onmousedown = ({ target, button, detail }: MouseEvent) => {
     if (
-      button === 0 &&
-      !(target instanceof Element && target.closest('button'))
+      button !== 0 ||
+      (target instanceof Element && target.closest('button'))
     ) {
-      void currentWindow.startDragging()
+      return
     }
+    if (detail >= 2) {
+      close()
+      return
+    }
+    void currentWindow.startDragging()
   }
 </script>
 
-<div
-  use:themeController
-  class="pin"
-  role="presentation"
-  {onpointerdown}
-  ondblclick={close}>
+<div use:themeController class="pin" role="presentation" {onmousedown}>
   {#if fullUrl}
     <img class="shot" src={fullUrl} alt="" draggable="false" />
   {/if}

@@ -102,8 +102,8 @@
     })
   }
 
-  const resetSession = () => {
-    endedSessionId = Math.max(endedSessionId, lastSessionId)
+  const resetSession = (resetId: number) => {
+    endedSessionId = Math.max(endedSessionId, lastSessionId, resetId)
     active = false
     aimed = null
     marquee = null
@@ -112,6 +112,12 @@
     held = Chord.released
     frozenReady = false
     frozenUrl = null
+    // The overlay is still visible until this acknowledges, so wait a frame to paint the blank layer before hiding.
+    void tick().then(() => {
+      requestAnimationFrame(() => {
+        void invoke('overlay_ready', { id: resetId }).catch(() => undefined)
+      })
+    })
   }
 
   const mode = $derived(
@@ -234,8 +240,8 @@
     overlay.listen<SessionPayload>('session', ({ payload }) => {
       applySession(payload)
     }),
-    overlay.listen('reset', () => {
-      resetSession()
+    overlay.listen<number>('reset', ({ payload }) => {
+      resetSession(payload)
     }),
     // Each overlay is sent its own copy of these events, converted to its display, and the global listen would also receive the other overlays' copies.
     overlay.listen<Aimed | null>('aim', ({ payload }) => {

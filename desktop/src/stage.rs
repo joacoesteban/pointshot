@@ -390,7 +390,7 @@ impl Stage {
         locked(&self.screens).keys().cloned().collect()
     }
 
-    fn close(&self, app: &AppHandle) {
+    async fn close(&self, app: &AppHandle) {
         platform::ungrab(app).ok();
         locked(&self.area_overlays).clear();
         *locked(&self.ready) = None;
@@ -401,8 +401,23 @@ impl Stage {
             .drain()
             .map(|(label, _)| label)
             .collect();
+        if screens.is_empty() {
+            return;
+        }
+        // Let each visible overlay paint the cleared layer before hiding, so the next session never flashes the old frame.
+        let reset_id = self.sessions.fetch_add(1, Ordering::AcqRel) + 1;
+        let (notify, painted) = oneshot::channel();
+        *locked(&self.ready) = Some(Ready {
+            session: reset_id,
+            remaining: screens.iter().cloned().collect(),
+            notify,
+        });
+        for label in &screens {
+            app.emit_to(label.as_str(), "reset", reset_id).ok();
+        }
+        tokio::time::timeout(READY_WAIT, painted).await.ok();
+        *locked(&self.ready) = None;
         for label in screens {
-            app.emit_to(label.as_str(), "reset", ()).ok();
             if let Some(window) = app.get_webview_window(&label) {
                 window.hide().ok();
             }
@@ -493,7 +508,7 @@ impl Stage {
         let picked = ended.await.ok().flatten();
         let frozen =
             picked.and_then(|Picked { frame, .. }| app.state::<FreezeBuffer>().crop(frame));
-        self.close(app);
+        self.close(app).await;
         let (source, window_id) = picker
             .finish(
                 picked.map(|Picked { frame, .. }| frame),
@@ -676,7 +691,7 @@ pub async fn start_with_mask(app: AppHandle, mode: String, mask: platform::Modif
         popup.show().ok();
     });
     if captured.is_err() {
-        stage.close(&app);
+        stage.close(&app).await;
         picker.finish(None, false).await;
     }
     match (shown, captured) {
