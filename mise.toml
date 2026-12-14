@@ -46,8 +46,13 @@ export PATH
 # macOS makensis crashes with std::bad_alloc under the C locale (iconv wchar_t mismatch).
 case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
   ""|C|POSIX)
-    export LANG="en_US.UTF-8"
-    export LC_ALL="en_US.UTF-8"
+    if [ "$(uname -s)" = Darwin ]; then
+      export LANG="en_US.UTF-8"
+      export LC_ALL="en_US.UTF-8"
+    else
+      export LANG="C.UTF-8"
+      export LC_ALL="C.UTF-8"
+    fi
     ;;
 esac
 
