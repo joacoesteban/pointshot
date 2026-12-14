@@ -11,7 +11,22 @@ run = "bunx tauri dev"
 [tasks."desktop:build"]
 description = "Build and bundle the desktop app for this platform"
 dir = "desktop"
-run = "bunx tauri build"
+run = '''
+if [ "$(uname -s)" = "Darwin" ] && [ -z "${APPLE_SIGNING_IDENTITY:-}" ]; then
+  author=$(node -p "require('../package.json').author" 2>/dev/null || true)
+  identities=$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"\(.*\)".*/\1/p')
+  APPLE_SIGNING_IDENTITY=$(
+    printf '%s\n' "$identities" | grep -m1 '^Developer ID Application:' ||
+    { [ -n "$author" ] && printf '%s\n' "$identities" | grep -m1 "^Apple Development:.*$author"; } ||
+    printf '%s\n' "$identities" | grep -m1 '^Apple Development:' ||
+    true
+  )
+  if [ -n "$APPLE_SIGNING_IDENTITY" ]; then
+    export APPLE_SIGNING_IDENTITY
+  fi
+fi
+bunx tauri build "$@"
+'''
 
 [tasks."desktop:check"]
 description = "Format check, lint and test the desktop app"
