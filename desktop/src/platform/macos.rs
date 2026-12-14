@@ -16,6 +16,7 @@ use core_foundation::number::CFNumber;
 use core_foundation::runloop::{CFRunLoop, kCFRunLoopCommonModes};
 use core_foundation::string::{CFString, CFStringRef};
 use core_foundation::{declare_TCFType, impl_TCFType};
+use core_graphics::display::CGDisplay;
 use core_graphics::event::{
     CGEvent, CGEventFlags, CGEventTap, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement,
     CGEventType, CGKeyCode, CallbackResult, EventField, KeyCode,
@@ -42,7 +43,7 @@ use std::ffi::c_void;
 use std::mem::MaybeUninit;
 use std::sync::{Mutex, OnceLock, PoisonError, mpsc};
 use std::time::Duration;
-use tauri::{AppHandle, Emitter, LogicalPosition, Manager, WebviewWindow};
+use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 use tauri_plugin_global_shortcut::Code;
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -1165,9 +1166,23 @@ fn native(
     })
 }
 
+fn appkit_frame(screen: &Screen, primary_height: f64) -> NSRect {
+    let x = f64::from(screen.origin.x) / screen.scale;
+    let y = f64::from(screen.origin.y) / screen.scale;
+    let width = f64::from(screen.size.width) / screen.scale;
+    let height = f64::from(screen.size.height) / screen.scale;
+    NSRect::new(
+        NSPoint::new(x, primary_height - y - height),
+        NSSize::new(width, height),
+    )
+}
+
 pub fn place(window: &WebviewWindow, screen: &Screen) -> tauri::Result<()> {
-    reposition(window, screen)?;
-    native(window, |window| window.setLevel(OVER_MENU_BAR))
+    let frame = appkit_frame(screen, CGDisplay::main().pixels_high() as f64);
+    native(window, move |window| {
+        window.setLevel(OVER_MENU_BAR);
+        window.setFrame_display(frame, true);
+    })
 }
 
 // The private flag NSPanel sets for its non-activating style, so the overlay never activates Pointshot.
@@ -1214,13 +1229,12 @@ pub fn pin_window(window: &WebviewWindow) -> tauri::Result<()> {
     })
 }
 
-// Sizes and moves a window without touching its level, which `place` raises over the menu bar.
+// Sets position and size atomically: tao's set_size calls NSWindow.setContentSize:, which anchors the bottom-left and shifts taller windows upward.
 pub fn reposition(window: &WebviewWindow, screen: &Screen) -> tauri::Result<()> {
-    window.set_position(LogicalPosition::new(
-        f64::from(screen.origin.x) / screen.scale,
-        f64::from(screen.origin.y) / screen.scale,
-    ))?;
-    window.set_size(screen.size.to_logical::<f64>(screen.scale))
+    let frame = appkit_frame(screen, CGDisplay::main().pixels_high() as f64);
+    native(window, move |window| {
+        window.setFrame_display(frame, true);
+    })
 }
 
 // Drags the file out of the window as Finder would, from the mouse-down that started it.
@@ -1830,6 +1844,51 @@ mod tests {
         for role in ["AXScrollArea", "AXGroup", "AXButton", "AXWebArea", ""] {
             assert!(!is_surface(role), "{role}");
         }
+    }
+
+    #[test]
+    fn appkit_frame_flips_y_from_primary_display_bottom_left() {
+        use tauri::{PhysicalPosition, PhysicalSize};
+
+        let primary = Screen {
+            origin: PhysicalPosition::new(0, 0),
+            size: PhysicalSize::new(3024, 1964),
+            scale: 2.0,
+        };
+        assert_eq!(
+            appkit_frame(&primary, 982.0),
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1512.0, 982.0))
+        );
+
+        let above = Screen {
+            origin: PhysicalPosition::new(0, -1080),
+            size: PhysicalSize::new(1920, 1080),
+            scale: 1.0,
+        };
+        assert_eq!(
+            appkit_frame(&above, 982.0),
+            NSRect::new(NSPoint::new(0.0, 982.0), NSSize::new(1920.0, 1080.0))
+        );
+
+        let below = Screen {
+            origin: PhysicalPosition::new(0, 982),
+            size: PhysicalSize::new(1920, 1080),
+            scale: 1.0,
+        };
+        assert_eq!(
+            appkit_frame(&below, 982.0),
+            NSRect::new(NSPoint::new(0.0, -1080.0), NSSize::new(1920.0, 1080.0))
+        );
+
+        let toast = Screen {
+            origin: PhysicalPosition::new(2248, 1636),
+            size: PhysicalSize::new(736, 288),
+            scale: 2.0,
+        };
+        assert_eq!(
+            appkit_frame(&toast, 982.0),
+            NSRect::new(NSPoint::new(1124.0, 20.0), NSSize::new(368.0, 144.0))
+        );
     }
 
     #[test]

@@ -232,12 +232,18 @@ impl Stage {
                     }
                 }
                 None => {
+                    let size = screen.size.to_logical::<f64>(screen.scale);
                     let window = WebviewWindowBuilder::new(
                         app,
                         label,
                         WebviewUrl::App("overlay.html".into()),
                     )
                     .title("Pointshot")
+                    .inner_size(size.width, size.height)
+                    .position(
+                        f64::from(screen.origin.x) / screen.scale,
+                        f64::from(screen.origin.y) / screen.scale,
+                    )
                     .transparent(true)
                     .decorations(false)
                     .shadow(false)
