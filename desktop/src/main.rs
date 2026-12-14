@@ -139,6 +139,7 @@ fn main() {
             stage::overlay_state,
             stage::sample_loupe,
             toast::toast_current,
+            toast::toast_ready,
             toast::toast_hover,
             toast::toast_dismiss,
             toast::toast_copy,

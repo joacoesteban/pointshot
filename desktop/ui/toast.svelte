@@ -1,7 +1,7 @@
 <script lang="ts">
   import { invoke } from '@tauri-apps/api/core'
   import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow'
-  import { onDestroy } from 'svelte'
+  import { onDestroy, tick } from 'svelte'
   import { match, P } from 'ts-pattern'
   import Symbol from '~/components/symbol.svelte'
   import { fileName, pathOf } from '~/lib/download'
@@ -11,6 +11,7 @@
   import { say } from './browser'
 
   type ToastShot = {
+    readonly generation: number
     readonly id: string
     readonly createdAt: number
     readonly url: string
@@ -55,6 +56,11 @@
     dragStart = null
     dragged = false
     shot = next
+    void tick().then(() => {
+      void invoke('toast_ready', { generation: next.generation }).catch(
+        () => undefined,
+      )
+    })
   }
 
   const asShot = ({

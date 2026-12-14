@@ -1529,13 +1529,11 @@ fn pointer(
         // Area mode needs the pointer in the overlay for its selection and loupe, and the other modes only the aim.
         CGEventType::MouseMoved => {
             let stage = app.state::<Stage>();
-            match stage.is_area_mode() {
-                true => {
-                    if let Some(target) = stage.under(point) {
-                        moved.send_replace(Some(target));
-                    }
+            match stage.under(point) {
+                Some((label, client)) if stage.is_area_mode(&label) => {
+                    moved.send_replace(Some((label, client)));
                 }
-                false => {
+                _ => {
                     aim.send_replace(Some(point));
                 }
             }

@@ -9,6 +9,7 @@ use tauri::{
     AppHandle, Emitter, EventTarget, Manager, PhysicalPosition, PhysicalRect, PhysicalSize, State,
     WebviewUrl, WebviewWindow, WebviewWindowBuilder,
 };
+use tokio::sync::oneshot;
 
 pub const TOAST: &str = "toast";
 const PIN_PREFIX: &str = "pin-";
@@ -18,6 +19,8 @@ const DISMISS_AFTER: Duration = Duration::from_millis(5000);
 const RESUME_AFTER: Duration = Duration::from_millis(2500);
 // How often a due toast checks again whether the pointer has left it, since a window that never activates may get no hover events.
 const HOVER_POLL: Duration = Duration::from_millis(500);
+// Ceiling for a hidden toast webview to paint the new shot before showing.
+const READY_WAIT: Duration = Duration::from_millis(60);
 // Staged drag copies kept besides the one being dragged.
 const DRAG_KEEP: usize = 5;
 // A pinned shot fits in this share of its display, and its shorter side is at least this many points.
@@ -27,6 +30,7 @@ const PIN_MIN_SIDE: f64 = 160.;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToastShot {
+    pub generation: u64,
     pub id: String,
     pub created_at: i64,
     pub url: String,
@@ -44,6 +48,7 @@ struct Inner {
     frame: Option<Frame>,
     generation: u64,
     hovered: bool,
+    ready: Option<(u64, oneshot::Sender<()>)>,
 }
 
 // Every change bumps the generation, so a timer armed before it finds it stale and leaves the toast alone.
@@ -55,13 +60,44 @@ impl ToastState {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub fn present(&self, shot: ToastShot, frame: Frame) -> u64 {
+    pub fn present(&self, mut shot: ToastShot, frame: Frame) -> (u64, ToastShot) {
         let mut inner = self.inner();
-        inner.current = Some(shot);
+        inner.generation += 1;
+        shot.generation = inner.generation;
+        inner.current = Some(shot.clone());
         inner.frame = Some(frame);
         inner.hovered = false;
-        inner.generation += 1;
-        inner.generation
+        inner.ready = None;
+        (inner.generation, shot)
+    }
+
+    fn expect_ready(&self, generation: u64) -> oneshot::Receiver<()> {
+        let (notify, painted) = oneshot::channel();
+        self.inner().ready = Some((generation, notify));
+        painted
+    }
+
+    fn clear_ready(&self, generation: u64) {
+        let mut inner = self.inner();
+        if inner
+            .ready
+            .as_ref()
+            .is_some_and(|(waiting, _)| *waiting == generation)
+        {
+            inner.ready = None;
+        }
+    }
+
+    pub fn mark_ready(&self, generation: u64) {
+        let mut inner = self.inner();
+        if inner
+            .ready
+            .as_ref()
+            .is_some_and(|(waiting, _)| *waiting == generation)
+            && let Some((_, notify)) = inner.ready.take()
+        {
+            notify.send(()).ok();
+        }
     }
 
     pub fn current(&self) -> Option<ToastShot> {
@@ -90,6 +126,7 @@ impl ToastState {
         inner.current = None;
         inner.frame = None;
         inner.hovered = false;
+        inner.ready = None;
     }
 
     // Whether a timer armed at this generation still speaks for the toast on screen.
@@ -249,11 +286,12 @@ fn prune_drag_folder(folder: &std::path::Path, keep: &str) -> std::io::Result<()
     Ok(())
 }
 
-pub fn show(app: &AppHandle, shot_id: &str) -> tauri::Result<()> {
+pub async fn show(app: &AppHandle, shot_id: &str) -> tauri::Result<()> {
     let Some(dto) = app.state::<ShotStore>().get(shot_id) else {
         return Ok(());
     };
     let shot = ToastShot {
+        generation: 0,
         full: crate::store::protocol_url("full", &dto.id),
         id: dto.id,
         created_at: dto.created_at,
@@ -267,14 +305,19 @@ pub fn show(app: &AppHandle, shot_id: &str) -> tauri::Result<()> {
         return Ok(());
     };
     let place = toast_placement(&screen);
-    let generation = app
-        .state::<ToastState>()
-        .present(shot.clone(), place.native_frame());
+    let state = app.state::<ToastState>();
+    let (generation, shot) = state.present(shot, place.native_frame());
     match app.get_webview_window(TOAST) {
         Some(existing) => {
             crate::platform::place(&existing, &place)?;
             crate::platform::floating(&existing).ok();
+            let painted =
+                (!existing.is_visible().unwrap_or(false)).then(|| state.expect_ready(generation));
             app.emit_to(EventTarget::webview_window(TOAST), "toast-shot", &shot)?;
+            if let Some(painted) = painted {
+                tokio::time::timeout(READY_WAIT, painted).await.ok();
+                state.clear_ready(generation);
+            }
             existing.show()?;
         }
         None => {
@@ -318,6 +361,11 @@ pub fn hide(app: &AppHandle) -> bool {
 #[tauri::command]
 pub fn toast_current(state: State<'_, ToastState>) -> Option<ToastShot> {
     state.current()
+}
+
+#[tauri::command]
+pub fn toast_ready(state: State<'_, ToastState>, generation: u64) {
+    state.mark_ready(generation);
 }
 
 #[tauri::command]
@@ -436,6 +484,7 @@ mod tests {
 
     fn shot(id: &str) -> ToastShot {
         ToastShot {
+            generation: 0,
             id: id.into(),
             created_at: 1,
             url: "app:Finder".into(),
@@ -467,11 +516,11 @@ mod tests {
     #[test]
     fn a_new_shot_outlives_the_earlier_timer() {
         let state = ToastState::default();
-        let first = state.present(shot("a"), frame());
-        let second = state.present(shot("b"), frame());
+        let (first, _) = state.present(shot("a"), frame());
+        let (second, second_shot) = state.present(shot("b"), frame());
         assert_ne!(first, second);
         assert!(!state.should_dismiss(first));
-        assert_eq!(state.current(), Some(shot("b")));
+        assert_eq!(state.current(), Some(second_shot));
         assert!(state.should_dismiss(second));
         assert_eq!(state.current(), None);
         assert!(!state.should_dismiss(second));
@@ -480,16 +529,16 @@ mod tests {
     #[test]
     fn hovering_holds_the_toast() {
         let state = ToastState::default();
-        let generation = state.present(shot("a"), frame());
+        let (generation, presented) = state.present(shot("a"), frame());
         assert_eq!(state.set_hovered(true), None);
         assert!(!state.should_dismiss(generation));
-        assert_eq!(state.current(), Some(shot("a")));
+        assert_eq!(state.current(), Some(presented));
     }
 
     #[test]
     fn leaving_rearms_a_fresh_timer() {
         let state = ToastState::default();
-        let generation = state.present(shot("a"), frame());
+        let (generation, _) = state.present(shot("a"), frame());
         state.set_hovered(true);
         let resumed = state.set_hovered(false).unwrap();
         assert!(!state.should_dismiss(generation));
@@ -501,7 +550,7 @@ mod tests {
     #[test]
     fn dismissing_clears_and_disarms() {
         let state = ToastState::default();
-        let generation = state.present(shot("a"), frame());
+        let (generation, _) = state.present(shot("a"), frame());
         state.set_hovered(true);
         state.dismiss();
         assert_eq!(state.current(), None);
@@ -513,7 +562,7 @@ mod tests {
     fn knows_when_the_pointer_rests_on_the_toast() {
         let state = ToastState::default();
         assert!(!state.cursor_inside(Point { x: 120., y: 60. }));
-        let generation = state.present(shot("a"), frame());
+        let (generation, _) = state.present(shot("a"), frame());
         assert!(state.is_current_generation(generation));
         assert!(state.cursor_inside(Point { x: 120., y: 60. }));
         assert!(!state.cursor_inside(Point { x: 99., y: 60. }));
@@ -526,8 +575,8 @@ mod tests {
     #[test]
     fn a_stale_timer_is_not_current() {
         let state = ToastState::default();
-        let first = state.present(shot("a"), frame());
-        let second = state.present(shot("b"), frame());
+        let (first, _) = state.present(shot("a"), frame());
+        let (second, _) = state.present(shot("b"), frame());
         assert!(!state.is_current_generation(first));
         assert!(state.is_current_generation(second));
         assert!(state.should_dismiss(second));

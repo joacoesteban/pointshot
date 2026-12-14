@@ -162,7 +162,7 @@ pub struct Stage {
     // Held while the overlays are synced, so a warm-up and a session take turns instead of one dropping the other.
     syncing: tokio::sync::Mutex<()>,
     in_session: AtomicBool,
-    area_mode: AtomicBool,
+    area_overlays: Mutex<HashSet<String>>,
     sessions: AtomicU64,
     // The session the overlays are painting, the overlays yet to say they have, and who waits for them.
     ready: Mutex<Option<Ready>>,
@@ -269,13 +269,21 @@ impl Stage {
         }
     }
 
-    pub fn set_area_mode(&self, active: bool) {
-        self.area_mode.store(active, Ordering::Release);
+    pub fn set_area_mode(&self, label: &str, active: bool) {
+        let mut overlays = locked(&self.area_overlays);
+        match active {
+            true => {
+                overlays.insert(label.to_owned());
+            }
+            false => {
+                overlays.remove(label);
+            }
+        }
     }
 
     #[cfg(target_os = "macos")]
-    pub fn is_area_mode(&self) -> bool {
-        self.area_mode.load(Ordering::Acquire)
+    pub fn is_area_mode(&self, label: &str) -> bool {
+        locked(&self.area_overlays).contains(label)
     }
 
     // Ends the session without a pick; does nothing when none is running.
@@ -332,7 +340,13 @@ impl Stage {
             freeze_nonce: freeze_nonce.map(ToOwned::to_owned),
             held,
         };
-        self.set_area_mode(!held.command && (held.shift || mode == "area"));
+        {
+            let mut overlays = locked(&self.area_overlays);
+            overlays.clear();
+            if !held.command && (held.shift || mode == "area") {
+                overlays.extend(screens.keys().cloned());
+            }
+        }
         *locked(&self.session_state) = Some(payload.clone());
         *locked(&self.screens) = screens.clone();
         *locked(&self.aimed) = None;
@@ -373,7 +387,7 @@ impl Stage {
 
     fn close(&self, app: &AppHandle) {
         platform::ungrab(app).ok();
-        self.set_area_mode(false);
+        locked(&self.area_overlays).clear();
         *locked(&self.ready) = None;
         app.state::<FreezeBuffer>().clear();
         *locked(&self.aimed) = None;
@@ -662,7 +676,7 @@ pub async fn start_with_mask(app: AppHandle, mode: String, mask: platform::Modif
     }
     match (shown, captured) {
         (false, Ok(Some(id))) => {
-            crate::toast::show(&app, &id).ok();
+            crate::toast::show(&app, &id).await.ok();
         }
         (true, Ok(Some(id))) => {
             main.iter().for_each(|main| {
@@ -764,10 +778,10 @@ pub fn overlay_ready(window: WebviewWindow, stage: State<'_, Stage>, id: u64) {
     stage.ready(window.label(), id);
 }
 
-// The overlay switched into or out of Area mode, which takes the pointer instead of the aim.
+// The overlay switched into or out of Area mode, which takes the pointer instead of the aim on its display.
 #[tauri::command]
-pub fn set_area_mode(stage: State<'_, Stage>, active: bool) {
-    stage.set_area_mode(active);
+pub fn set_area_mode(window: WebviewWindow, stage: State<'_, Stage>, active: bool) {
+    stage.set_area_mode(window.label(), active);
 }
 
 // An overlay that loads after the session event went out asks for it instead.
