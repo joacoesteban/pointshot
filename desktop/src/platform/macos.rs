@@ -1463,32 +1463,35 @@ fn key(app: &AppHandle, kind: CGEventType, event: &CGEvent) -> CallbackResult {
     if matches!(kind, CGEventType::KeyDown) && keycode == KeyCode::ESCAPE {
         app.state::<Stage>().cancel();
     }
-    let Some((label, _)) = cursor(app).and_then(|point| app.state::<Stage>().under(point)) else {
-        return pass;
-    };
     let down = match (kind, key) {
         (CGEventType::KeyDown, _) => true,
         (CGEventType::FlagsChanged, "Shift") => flags.contains(CGEventFlags::CGEventFlagShift),
         (CGEventType::FlagsChanged, _) => flags.contains(CGEventFlags::CGEventFlagCommand),
         _ => false,
     };
-    app.emit_to(
-        label,
-        "key",
-        Key {
-            kind: match down {
-                true => "keydown",
-                false => "keyup",
-            },
-            key,
-            code,
-            shift_key: flags.contains(CGEventFlags::CGEventFlagShift),
-            ctrl_key: flags.contains(CGEventFlags::CGEventFlagControl),
-            alt_key: flags.contains(CGEventFlags::CGEventFlagAlternate),
-            meta_key: flags.contains(CGEventFlags::CGEventFlagCommand),
+    let payload = Key {
+        kind: match down {
+            true => "keydown",
+            false => "keyup",
         },
-    )
-    .ok();
+        key,
+        code,
+        shift_key: flags.contains(CGEventFlags::CGEventFlagShift),
+        ctrl_key: flags.contains(CGEventFlags::CGEventFlagControl),
+        alt_key: flags.contains(CGEventFlags::CGEventFlagAlternate),
+        meta_key: flags.contains(CGEventFlags::CGEventFlagCommand),
+    };
+    // Key releases and modifier changes go to every overlay so Space or Shift never sticks on a display the pointer left.
+    if !down || matches!(kind, CGEventType::FlagsChanged) {
+        for label in app.state::<Stage>().overlays() {
+            app.emit_to(label, "key", &payload).ok();
+        }
+        return pass;
+    }
+    let Some((label, _)) = cursor(app).and_then(|point| app.state::<Stage>().under(point)) else {
+        return pass;
+    };
+    app.emit_to(label, "key", &payload).ok();
     pass
 }
 

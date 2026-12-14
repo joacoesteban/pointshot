@@ -261,21 +261,24 @@ fn forward(
         true => "keydown",
         false => "keyup",
     };
-    window
-        .emit_to(
-            window.label(),
-            "key",
-            Key {
-                kind,
-                key,
-                code,
-                shift_key: held([VK_LSHIFT, VK_RSHIFT]),
-                ctrl_key: held([VK_LCONTROL, VK_RCONTROL]),
-                alt_key: held([VK_LMENU, VK_RMENU]),
-                meta_key: held([VK_LWIN, VK_RWIN]),
-            },
-        )
-        .ok();
+    let payload = Key {
+        kind,
+        key,
+        code,
+        shift_key: held([VK_LSHIFT, VK_RSHIFT]),
+        ctrl_key: held([VK_LCONTROL, VK_RCONTROL]),
+        alt_key: held([VK_LMENU, VK_RMENU]),
+        meta_key: held([VK_LWIN, VK_RWIN]),
+    };
+    // Key releases and modifier changes go to every overlay so Space or Shift never sticks on a display the pointer left.
+    if !down || matches!(key, "Shift" | "Control") {
+        let app = window.app_handle();
+        for label in app.state::<crate::stage::Stage>().overlays() {
+            app.emit_to(label, "key", &payload).ok();
+        }
+    } else {
+        window.emit_to(window.label(), "key", &payload).ok();
+    }
     Some(key)
 }
 

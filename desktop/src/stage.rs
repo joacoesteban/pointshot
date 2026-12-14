@@ -385,6 +385,11 @@ impl Stage {
             .find_map(|(label, screen)| screen.holds(point).map(|client| (label.clone(), client)))
     }
 
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    pub fn overlays(&self) -> Vec<String> {
+        locked(&self.screens).keys().cloned().collect()
+    }
+
     fn close(&self, app: &AppHandle) {
         platform::ungrab(app).ok();
         locked(&self.area_overlays).clear();

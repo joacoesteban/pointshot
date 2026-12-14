@@ -321,6 +321,14 @@
       void invoke('focus')
     })
 
+  fromEvent(document.documentElement, 'mouseleave')
+    .pipe(bag.sink())
+    .subscribe(() => {
+      if (marquee === null) {
+        space = false
+      }
+    })
+
   onDestroy(() => {
     bag.dispose()
     unlisteners.forEach((pending) => {
@@ -336,6 +344,10 @@
   bind:innerHeight={height}
   {onkeydown}
   {onkeyup}
+  onblur={() => {
+    space = false
+    held = Chord.released
+  }}
   oncontextmenu={(event: MouseEvent) => {
     event.preventDefault()
     cancel()
